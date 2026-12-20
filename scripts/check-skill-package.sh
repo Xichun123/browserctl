@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+source_skill="$repo_root/skills/browserctl"
+
+if ! command -v skills >/dev/null 2>&1; then
+  printf 'error: skills CLI is required (npm install -g skills)\n' >&2
+  exit 1
+fi
+
+skill_count=$(find "$repo_root/skills" -name SKILL.md -type f | wc -l | tr -d ' ')
+if [[ "$skill_count" != "1" ]]; then
+  printf 'error: expected one source skill, found %s\n' "$skill_count" >&2
+  exit 1
+fi
+
+list_output=$(skills add "$repo_root" --list)
+if ! printf '%s\n' "$list_output" | grep -q 'browserctl'; then
+  printf 'error: skills CLI did not discover the browserctl skill\n' >&2
+  exit 1
+fi
+
+temp_home=$(mktemp -d)
+trap 'rm -rf "$temp_home"' EXIT
+
+HOME="$temp_home" skills add "$repo_root" \
+  --skill browserctl \
+  --global \
+  --agent universal \
+  --yes \
+  --copy >/dev/null
+
+install_root="$temp_home/.agents/skills/browserctl"
+if [[ ! -f "$install_root/SKILL.md" ]]; then
+  printf 'error: missing installed SKILL.md at %s\n' "$install_root" >&2
+  exit 1
+fi
+
+while IFS= read -r -d '' source_file; do
+  relative_path=${source_file#"$source_skill/"}
+  installed_file="$install_root/$relative_path"
+  if [[ ! -f "$installed_file" ]]; then
+    printf 'error: missing companion file %s\n' "$installed_file" >&2
+    exit 1
+  fi
+  cmp "$source_file" "$installed_file"
+done < <(find "$source_skill" -type f -print0)
+
+printf 'browserctl skill discovery and isolated installation passed\n'

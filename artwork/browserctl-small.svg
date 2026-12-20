@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <title>Browserctl toolbar</title>
+  <defs>
+    <linearGradient id="blue" x1=".14" y1="0" x2=".73" y2="1">
+      <stop stop-color="#16baff"/><stop offset=".45" stop-color="#1266f5"/><stop offset="1" stop-color="#3920db"/>
+    </linearGradient>
+  </defs>
+  <rect width="16" height="16" rx="4.15" fill="url(#blue)"/>
+  <!-- Larger counters and no shading to keep the pointer legible at 16 DIP. -->
+  <path fill="#fff" fill-rule="evenodd" d="M3 3.5Q3 2 4.5 2H8.8C12.5 2 13.5 6.1 11 7.5C14.7 9 13.5 14 9.4 14H4.5Q3 14 3 12.5Z
+    M6 4H8.5C10.5 4 10.5 6.2 8.5 6.2H6Z
+    M5 7.4L11 9L9 10L10.8 11.8L9.6 13L7.85 11.2L7 13Z"/>
+</svg>

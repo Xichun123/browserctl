@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  go:
+    name: Go / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Check formatting and vet
+        run: |
+          test -z "$(gofmt -l .)"
+          go vet ./...
+      - name: Run unit tests
+        run: go test -race -v ./...
+      - name: Check shell scripts syntax
+        run: bash -n scripts/install.sh scripts/package.sh scripts/check-skill-package.sh
+      - name: Package and verify isolated offline install
+        run: |
+          set -euo pipefail
+          ./scripts/package.sh v0.0.0-ci
+          tmp_home=$(mktemp -d /tmp/bctl-ci.XXXXXX)
+          trap 'rm -rf "$tmp_home"' EXIT
+          HOME="$tmp_home" bash scripts/install.sh --from-dir dist v0.0.0-ci --setup
+          (cd /tmp && HOME="$tmp_home" "$tmp_home/.local/bin/browserctl" --version)
+          (cd /tmp && HOME="$tmp_home" "$tmp_home/.local/bin/browserctl" setup --dry-run)
+          test -f "$tmp_home/.local/share/browserctl/extension/manifest.json"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-${{ runner.os }}-${{ runner.arch }}
+          path: dist/
+          if-no-files-found: error
+
+  agent-skill:
+    name: Agent Skill package
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "20"
+      - name: Install skills CLI
+        run: npm install --global skills@1.5.15
+      - name: Validate discovery and installation
+        run: scripts/check-skill-package.sh
