@@ -188,11 +188,6 @@ async function dispatch(r, connection) {
     if (r.group) {
       try { output.group = await groupTab(tab, r.group) }
       catch (e) { output.warning = e.message }
-    } else if (!r.window && r.autoGroup) {
-      try {
-        const gid = await groupTab(tab, r.autoGroup, { color: 'grey', collapseOnCreate: true })
-        if (typeof gid === 'number') output.group = gid
-      } catch { /* Best-effort auto-grouping; never fail open if tabGroups is unavailable. */ }
     }
     return output
   }

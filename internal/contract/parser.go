@@ -445,9 +445,6 @@ func Parse(argv []string, defaults map[string]any, envSession string) (*Request,
 	if name == "read" && opts["out"] != nil && (opts["offset"] != nil || opts["limit"] != nil) {
 		return nil, UsageField(name, "--out", "cannot combine with --offset or --limit", "read --out 保存完整正文，不可与 --offset/--limit 同时使用", nil)
 	}
-	if name == "open" && opts["group"] != nil && opts["no-group"] == true {
-		return nil, UsageField(name, "--group/--no-group", "mutually exclusive", "--group 与 --no-group 不能同时使用", nil)
-	}
 	if name == "close" && opts["all-opened"] == true {
 		if opts["session"] != nil || opts["tab"] != nil {
 			return nil, UsageField(name, "--all-opened", "cannot combine with --session or --tab", "--all-opened 不能与 --session 或 --tab 同时使用", nil)

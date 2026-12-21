@@ -563,7 +563,7 @@ func ResolveTab(id string, scope Scope) (store.Target, error) {
 	return ValidateIdentity(b, p, t)
 }
 
-func OpenTab(url string, window bool, group string, autoGroup string, scope Scope, peer *Peer) (store.Target, error) {
+func OpenTab(url string, window bool, group string, scope Scope, peer *Peer) (store.Target, error) {
 	var p Peer
 	var err error
 	if peer != nil {
@@ -578,8 +578,6 @@ func OpenTab(url string, window bool, group string, autoGroup string, scope Scop
 		params := map[string]any{"url": url, "window": win}
 		if group != "" {
 			params["group"] = group
-		} else if !win && autoGroup != "" {
-			params["autoGroup"] = autoGroup
 		}
 		return SendToPeer(p, "open", params, scope.Timeout)
 	}

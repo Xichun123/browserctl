@@ -224,7 +224,7 @@ func Discover(req *Request) (map[string]any, error) {
 			"browserctl close --session demo",
 		},
 		"rules": []string{
-			"连续查多页用 go 复用原标签；open 默认归入折叠 Browserctl 组，用完必须 close（forget 仅归还 use 借用页）；--operation-id 防重放；--dry-run 真实预检",
+			"连续查多页用 go 复用原标签；open 默认后台打开且不建标签组，用完必须 close（forget 仅归还 use 借用页）；--operation-id 防重放；--dry-run 真实预检",
 			"以 - 开头或含换行输入用 fill --value 或 --stdin；全局选项子命令前后皆可；超 28KiB 自动落盘 spill_file 并附 spill_shape",
 			"NEEDS_HUMAN 保留标签待人处理；outcome=unknown 先核对再 resume，禁重放",
 		},

@@ -12,7 +12,7 @@ const (
 )
 
 // CLIVersion is overridden at release build time via -ldflags -X.
-var CLIVersion = "0.2.0"
+var CLIVersion = "0.2.1"
 
 // Exit codes cleanly separated from business status.
 const (

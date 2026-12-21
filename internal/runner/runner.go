@@ -902,11 +902,7 @@ func createTab(rawURL string, opts map[string]any) (store.Target, error) {
 			return store.Target{}, contract.NewFailure("DEBUG_UPDATE_REQUIRED", "当前调试进程不支持内部页", "空闲时执行 browserctl debug disconnect，再用 debug connect 重新授权", map[string]any{"dispatched": false})
 		}
 	}
-	autoGroup := ""
-	if !setup.IsIsolated() && !boolOpt(opts, "window") && !boolOpt(opts, "no-group") && strOpt(opts, "group") == "" {
-		autoGroup = "Browserctl"
-	}
-	return bridge.OpenTab(rawURL, boolOpt(opts, "window"), strOpt(opts, "group"), autoGroup, scope, &peer)
+	return bridge.OpenTab(rawURL, boolOpt(opts, "window"), strOpt(opts, "group"), scope, &peer)
 }
 
 func sameURLIgnoringTrailingSlash(a, b string) bool {

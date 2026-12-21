@@ -107,8 +107,7 @@ var AllOptions = map[string]OptionSpec{
 	"format":         {Name: "format", Type: "string", Values: []string{"text", "article", "markdown"}, Desc: "正文提取格式"},
 	"signed-in":      {Name: "signed-in", Type: "string", Desc: "登录后可见的 CSS 选择器标志"},
 	"window":         {Name: "window", Type: "boolean", Desc: "在独立非前台窗口打开"},
-	"group":          {Name: "group", Type: "string", Desc: "原生标签组名称（覆盖默认折叠 Browserctl 组）"},
-	"no-group":       {Name: "no-group", Type: "boolean", Desc: "不归入默认 Browserctl 折叠标签组"},
+	"group":          {Name: "group", Type: "string", Desc: "可选：放入指定原生标签组（默认不建组，避免触发 Chrome 自动保存/同步分组）"},
 	"workspace":      {Name: "workspace", Type: "string", Desc: "关联多个任务的工作组名称"},
 	"keep-open":      {Name: "keep-open", Type: "boolean", Desc: "明确保留自建标签页不关闭，仅解除 --session 绑定"},
 	"all-opened":     {Name: "all-opened", Type: "boolean", Desc: "关闭当前范围全部空闲自建标签（保护借用、暂停与用户已接管页）"},
@@ -218,9 +217,9 @@ func init() {
 	list := []CommandSpec{
 		// session
 		{Name: "open", Group: "session", Args: "<url>", Effect: "navigate", Target: "optional", InternalPages: true,
-			Summary:      "后台打开网页、本地文件或 chrome:// 内部页（日常 Chrome 默认归入折叠 Browserctl 组）",
-			Options:      concat([]string{"session"}, optScope, []string{"window", "group", "no-group", "workspace", "timeout"}),
-			Constraints:  []string{"连续看多页用 go 复用原标签；--group 与 --no-group 互斥；用完自建标签请 close"},
+			Summary:      "后台打开网页、本地文件或 chrome:// 内部页（默认不建标签组）",
+			Options:      concat([]string{"session"}, optScope, []string{"window", "group", "workspace", "timeout"}),
+			Constraints:  []string{"连续看多页用 go 复用原标签；用完自建标签请 close；默认不建标签组（显式传 --group 才分组）"},
 			CommonErrors: []string{"SESSION_EXISTS", "LOAD_FAILED", "NEEDS_HUMAN", "BRIDGE_UNAVAILABLE"},
 			Example:      "browserctl open https://example.com --session demo"},
 		{Name: "use", Group: "session", Args: "<id>", Effect: "local", Target: "session",

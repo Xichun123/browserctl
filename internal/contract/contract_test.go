@@ -228,12 +228,9 @@ func TestURLValidation(t *testing.T) {
 }
 
 func TestTabLifecycleFlagsValidation(t *testing.T) {
-	// open: --group and --no-group are mutually exclusive
-	if r, err := Parse([]string{"open", "https://example.com", "--session", "s1", "--no-group"}, nil, ""); err != nil || r.Opts["no-group"] != true {
-		t.Fatalf("expected open --no-group to parse, got req=%+v err=%v", r, err)
-	}
-	if _, err := Parse([]string{"open", "https://example.com", "--group", "Work", "--no-group"}, nil, ""); err == nil {
-		t.Fatal("expected USAGE error for --group + --no-group")
+	// open: --group is opt-in
+	if r, err := Parse([]string{"open", "https://example.com", "--session", "s1", "--group", "Work"}, nil, ""); err != nil || r.Opts["group"] != "Work" {
+		t.Fatalf("expected open --group Work to parse, got req=%+v err=%v", r, err)
 	}
 
 	// forget: --keep-open allowed
