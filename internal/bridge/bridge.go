@@ -41,7 +41,7 @@ func recoveryHint() string {
 	if setup.IsIsolated() {
 		return "运行 browserctl sandbox start"
 	}
-	return "用 browserctl doctor 检查 Browserctl 扩展和本机注册"
+	return "用 browserctl doctor 检查 Browserctl 扩展和本机注册；免登录公开网页可改用 browserctl sandbox start"
 }
 
 func errUnavailable() *contract.Failure {
@@ -95,21 +95,36 @@ func BrowserError(raw map[string]any) *contract.Failure {
 		}
 	}
 	hints := map[string]string{
-		"TIMEOUT":           "先检查页面，不要直接重复上一步",
-		"TAB_UNAVAILABLE":   "browserctl tabs",
-		"STALE_REF":         "重新 snapshot 后定位",
-		"PERMISSION_DENIED": "检查 Chrome 权限、内部页面或管理策略",
-		"DEBUGGER_BUSY":     "目标标签已有其他调试器，请先释放该标签",
+		"TIMEOUT":           "先用 read 或 snapshot 核对页面状态，切勿直接重放；如操作或加载本身较慢可加 --timeout SEC",
+		"TAB_UNAVAILABLE":   "指定标签已关闭或不可访问；用 browserctl tabs 重新查看可用标签",
+		"STALE_REF":         "页面已更新，请重新 snapshot 后使用新引用",
+		"NAVIGATING":        "页面正在跳转或刷新，先执行 wait ready 或稍后重新 snapshot",
+		"NOT_RECORDING":     "先执行 network start（或 console start）开启监听；network start 幂等且不会清空已有记录",
+		"NO_DIALOG":         "当前没有待处理的原生弹窗；可用 snapshot 或 read 核对页面状态",
+		"PERMISSION_DENIED": "检查 Chrome 权限、受限内部页或扩展管理策略",
+		"DEBUGGER_BUSY":     "目标标签已被 Chrome DevTools 或其他调试器占用，请先关闭该页 DevTools 或用 open 新建独立标签",
+		"DIALOG_OPEN":       "页面有未处理的原生弹窗，先用 dialog status 核对，再用 dialog accept 或 dialog dismiss 处理",
 	}
 	h := hints[code]
 	if h == "" {
-		h = "检查目标页面和 Chrome 状态"
+		h = "用 read 或 snapshot 核对当前页状态；若扩展连接异常请运行 browserctl doctor"
 	}
-	f := contract.NewFailure(code, msg, h)
+	var details map[string]any
+	if dm, ok := raw["details"].(map[string]any); ok && len(dm) > 0 {
+		details = make(map[string]any, len(dm))
+		for k, v := range dm {
+			details[k] = v
+		}
+	}
+	f := contract.NewFailure(code, msg, h, details)
 	if code == "STALE_REF" {
 		f.Next = &contract.NextAction{Op: "snapshot"}
 	} else if code == "TAB_UNAVAILABLE" {
 		f.Next = &contract.NextAction{Op: "tabs"}
+	} else if code == "NAVIGATING" {
+		f.Next = &contract.NextAction{Op: "wait", Args: map[string]any{"kind": "ready"}}
+	} else if code == "DIALOG_OPEN" {
+		f.Next = &contract.NextAction{Op: "dialog", Args: map[string]any{"action": "status"}}
 	}
 	return f
 }
@@ -263,7 +278,7 @@ func (m *muxConn) call(req map[string]any, timeout time.Duration) (any, error) {
 		m.mu.Lock()
 		delete(m.pending, cid)
 		m.mu.Unlock()
-		return nil, contract.NewFailure("TIMEOUT", "Chrome 连接超时", "先核对标签状态，避免重复操作")
+		return nil, contract.NewFailure("TIMEOUT", "Chrome 连接超时", "先用 sessions 与 snapshot 核对结果后再决定是否 resume；如脚本或加载本身较慢，确认安全后可加 --timeout SEC")
 	}
 }
 
@@ -304,7 +319,7 @@ func RPC(path string, req map[string]any, timeoutSec int, mux bool, decodeErr fu
 	raw, err := wire.ReadFrame(br, wire.ResponseLimit)
 	if err != nil {
 		if ne, ok := err.(net.Error); ok && ne.Timeout() {
-			return nil, contract.NewFailure("TIMEOUT", "Chrome 连接超时", "先核对标签状态，避免重复操作")
+			return nil, contract.NewFailure("TIMEOUT", "Chrome 连接超时", "先用 sessions 与 snapshot 核对结果后再决定是否 resume；如脚本或加载本身较慢，确认安全后可加 --timeout SEC")
 		}
 		if f, ok := err.(*contract.Failure); ok {
 			return nil, f
@@ -434,7 +449,9 @@ func MatchingPeers(scope Scope, wake bool, debug bool) ([]Peer, error) {
 		sel = append(sel, p)
 	}
 	if len(sel) == 0 {
-		return nil, contract.NewFailure("PROFILE_UNAVAILABLE", "原来的 Chrome 实例或配置已断开", "用 profiles 和 tabs 重新定位，已失效的任务可用 forget 解除")
+		f := contract.NewFailure("PROFILE_UNAVAILABLE", "原来的 Chrome 实例或配置已断开", "用 profiles 和 tabs 重新定位，已失效的任务可用 browserctl cleanup --apply 清理")
+		f.Next = &contract.NextAction{Op: "cleanup", Args: map[string]any{"apply": true}}
+		return nil, f
 	}
 	if scope.Profile != "" && len(sel) > 1 {
 		return nil, contract.NewFailure("AMBIGUOUS_PROFILE", "多个配置使用了相同名称", "browserctl profiles")
@@ -546,7 +563,7 @@ func ResolveTab(id string, scope Scope) (store.Target, error) {
 	return ValidateIdentity(b, p, t)
 }
 
-func OpenTab(url string, window bool, group string, scope Scope, peer *Peer) (store.Target, error) {
+func OpenTab(url string, window bool, group string, autoGroup string, scope Scope, peer *Peer) (store.Target, error) {
 	var p Peer
 	var err error
 	if peer != nil {
@@ -561,6 +578,8 @@ func OpenTab(url string, window bool, group string, scope Scope, peer *Peer) (st
 		params := map[string]any{"url": url, "window": win}
 		if group != "" {
 			params["group"] = group
+		} else if !win && autoGroup != "" {
+			params["autoGroup"] = autoGroup
 		}
 		return SendToPeer(p, "open", params, scope.Timeout)
 	}
@@ -643,7 +662,7 @@ func Doctor() (map[string]any, error) {
 		hint := recoveryHint()
 		if !setup.IsIsolated() {
 			if installed {
-				hint = "在 chrome://extensions 加载或重新加载 Browserctl，若显示 OFF 则点击扩展恢复"
+				hint = "在 chrome://extensions 加载或重新加载 Browserctl，若显示 OFF 则点击扩展恢复；若仅访问免登录公开网页，可用 browserctl sandbox start"
 			} else {
 				hint = "运行 browserctl setup"
 			}
@@ -671,6 +690,7 @@ type Chrome struct {
 	InputSent      bool
 	ActionSent     bool
 	MayHaveWritten bool
+	OpenedDialog   map[string]any
 	CheckPage      func(map[string]any) error
 	FailedPage     map[string]any
 	HistoryTarget  map[string]any
@@ -745,6 +765,21 @@ func (c *Chrome) Sequence(steps [][]any) ([]map[string]any, error) {
 	raw, err := c.Command("sequence", map[string]any{"steps": steps})
 	if err != nil {
 		return nil, err
+	}
+	if m, ok := raw.(map[string]any); ok {
+		if dlg, ok := m["dialog"].(map[string]any); ok && dlg != nil {
+			c.OpenedDialog = dlg
+			arr, _ := m["results"].([]any)
+			out := make([]map[string]any, len(arr))
+			for i, item := range arr {
+				if rm, ok := item.(map[string]any); ok {
+					out[i] = rm
+				} else {
+					out[i] = map[string]any{}
+				}
+			}
+			return out, nil
+		}
 	}
 	arr, ok := raw.([]any)
 	if !ok || len(arr) != len(steps) {

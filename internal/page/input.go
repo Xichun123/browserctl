@@ -26,6 +26,17 @@ var prepareReasons = map[string]string{
 	"FOCUS_FAILED":      "目标没有获得焦点",
 }
 
+var prepareHints = map[string]string{
+	"STALE_REF":         "页面元素已变更，请重新 snapshot 后使用新引用",
+	"FRAME_UNSUPPORTED": "先执行 browserctl frames 获取子框架 ID，再加 --frame ID 重试",
+	"DISABLED":          "控件当前禁用，先完成前置勾选/输入，再重新 snapshot 核对",
+	"NOT_VISIBLE":       "目标不在可见区域或已隐藏，先 scroll 到目标位置或重新 snapshot 核对",
+	"OBSCURED":          "目标被 details.blocker 遮挡：先关闭弹窗/遮罩，或 scroll 后重新 snapshot 再操作",
+	"WRONG_CONTROL":     "控件类型与命令不匹配：下拉框用 select、按钮/复选框用 click、输入框用 fill、文件框用 upload",
+	"OPTION_NOT_FOUND":  "先用 snapshot 查看该 select 的可用 options（优先传 value，其次传可见 label）",
+	"FOCUS_FAILED":      "控件未能获焦：检查是否被遮挡，或先 click 目标后再 fill/press",
+}
+
 func randomGroupID() string {
 	var b [8]byte
 	_, _ = rand.Read(b[:])
@@ -120,7 +131,11 @@ func withElement(chrome *bridge.Chrome, p map[string]any, target string, fn func
 			if msg == "" {
 				msg = errCode
 			}
-			return nil, contract.NewFailure(errCode, msg, "请检查页面并重新 snapshot", details)
+			hint := prepareHints[errCode]
+			if hint == "" {
+				hint = "请检查页面并重新 snapshot"
+			}
+			return nil, contract.NewFailure(errCode, msg, hint, details)
 		}
 		return val, nil
 	}
@@ -165,6 +180,29 @@ func mouseStep(kind string, x, y float64, button string, clickCount int) []any {
 		"clickCount": clickCount,
 		"buttons":    buttons,
 	}}
+}
+
+// WakeBackgroundFrame forces a single lightweight 1x1 compositor frame on background tabs
+// so Chromium runs rAF, IntersectionObserver, and virtualized infinite-scroll feeds
+// without activating or stealing focus from the user's current tab.
+func WakeBackgroundFrame(chrome *bridge.Chrome, p map[string]any) {
+	if chrome == nil {
+		return
+	}
+	if p != nil {
+		if focused, _ := p["focused"].(bool); focused {
+			return
+		}
+		if strings.HasPrefix(strings.ToLower(strOf(p["url"])), "chrome:") {
+			return
+		}
+	}
+	_, _ = chrome.CDP("Page.captureScreenshot", map[string]any{
+		"format":      "jpeg",
+		"quality":     1,
+		"fromSurface": true,
+		"clip":        map[string]any{"x": 0, "y": 0, "width": 1, "height": 1, "scale": 1},
+	})
 }
 
 func sendInput(chrome *bridge.Chrome, p map[string]any, events [][]any) error {
@@ -238,6 +276,10 @@ func pointerAction(chrome *bridge.Chrome, p map[string]any, cmd, from, to string
 	if cmd == "click" && (strings.HasPrefix(from, "@") || chrome.TextTarget != "") {
 		if err := sendInput(chrome, p, [][]any{mouseStep("mouseMoved", px, py, "none", 0)}); err != nil {
 			return nil, err
+		}
+		if chrome.OpenedDialog != nil {
+			chrome.ActionSent = true
+			return map[string]any{"point": map[string]any{"x": px, "y": py}}, nil
 		}
 		nx, ny, err := locatePt(from)
 		if err != nil {
@@ -353,6 +395,7 @@ var retryableLookup = map[string]bool{
 func Interact(chrome *bridge.Chrome, p map[string]any, req *contract.Request) (map[string]any, error) {
 	chrome.InputSent = false
 	chrome.ActionSent = false
+	chrome.OpenedDialog = nil
 	chrome.TextTarget = strOf(req.Opts["text"])
 	defer func() { chrome.TextTarget = "" }()
 
@@ -435,15 +478,25 @@ func performInput(chrome *bridge.Chrome, p map[string]any, cmd string, args []st
 		}
 		delta := map[string]any{"left": dx, "top": dy}
 		if target != "" {
-			return withElement(chrome, p, target, func(run func(string, any) (map[string]any, error), _ string) (map[string]any, error) {
+			res, err := withElement(chrome, p, target, func(run func(string, any) (map[string]any, error), _ string) (map[string]any, error) {
 				chrome.ActionSent = true
 				return run("scroll", delta)
 			})
+			if err != nil {
+				return nil, err
+			}
+			if !boolOpt(opts, "no-wait") {
+				WakeBackgroundFrame(chrome, p)
+			}
+			return res, nil
 		}
 		chrome.ActionSent = true
 		v, err := Evaluate(chrome, dom.Call(`function(dom, d){ return dom.scroll(d); }`, delta))
 		if err != nil {
 			return nil, err
+		}
+		if !boolOpt(opts, "no-wait") {
+			WakeBackgroundFrame(chrome, p)
 		}
 		m, _ := v.(map[string]any)
 		return m, nil
@@ -548,7 +601,7 @@ func performInput(chrome *bridge.Chrome, p map[string]any, cmd string, args []st
 				return nil, err
 			}
 			if ok, _ := res["selected"].(bool); !ok {
-				return nil, contract.NewFailure("SELECTION_FAILED", "页面未保留该选项", "检查控件是否可用")
+				return nil, contract.NewFailure("SELECTION_FAILED", "页面未保留该选项", "用 snapshot 查看该 select 的可用 options（优先传 value，其次可见 label），并确认页面脚本未重置选项")
 			}
 			return res, nil
 

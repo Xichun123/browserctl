@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Browserctl",
   "description": "Connect trusted local browserctl commands to this Chrome profile. Click the toolbar icon to pause or resume.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "minimum_chrome_version": "125",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAoR0hsbZEx4KY7TqMv5bRKbPKKYrbOcpnkrZfLI8di3fmrDFH0asNpbmWvoL8NA4Qh2pbcRrD+zslhc9hX9NYwRX7y3blo9Pae1YFy2d3DCfy7NcNEBV77PZS7494Oz7sFBQh+13Xm+RtMYO/VHmdLbYLVh0HG1LMG8Q82SjMKBP8bVACeoYlzOmhmp3dvo9gu7614Uu/uTjYzMez9ls4rtbDiJpUbWYDpAcDjouvOGGLKahS75mpYa8f+DwhdoFCVSOAXP59BLH7XkHi+r5GJ54u19hOD4dwW56NlUo+S0cwvkiXWoGjjNxCFI2Rn0BKOMCT24/bzYNRVM44diubLQIDAQAB",
   "icons": {

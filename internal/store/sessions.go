@@ -57,7 +57,7 @@ func errConflict() *contract.Failure {
 }
 
 func errBusy() *contract.Failure {
-	f := contract.NewFailure("TAB_BUSY", "该标签有命令正在执行", "等待该命令结束，先核对结果再决定是否继续")
+	f := contract.NewFailure("TAB_BUSY", "该标签有命令正在执行", "同一 --session 或标签须串行执行命令（勿并发调用）；等待前一条结束后用 sessions 核对状态再继续")
 	f.Next = &contract.NextAction{Op: "sessions"}
 	return f
 }
@@ -376,17 +376,18 @@ func BindSession(name string, target Target, opened bool, workspace string) erro
 	})
 }
 
-func ForgetSession(name string) error {
+func ForgetSession(name string, keepOpen bool) (*SessionInfo, error) {
 	db, err := OpenDB(true)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if db == nil {
-		return errMissing()
+		return nil, errMissing()
 	}
 	defer db.Close()
 	scope := ScopeHash()
-	return withImmediateTx(db, func() error {
+	var forgotten *SessionInfo
+	err = withImmediateTx(db, func() error {
 		row, err := findNamed(db, scope, name)
 		if err != nil {
 			return err
@@ -397,6 +398,32 @@ func ForgetSession(name string) error {
 		if row.PID.Valid {
 			return errBusy()
 		}
+		if row.Opened != 0 && !keepOpen {
+			details := map[string]any{"dispatched": false, "origin": "opened", "session": name}
+			if row.Tab.Valid && row.Tab.String != "" {
+				details["tab"] = row.Tab.String
+			}
+			f := contract.NewFailure(
+				"OPENED_TAB",
+				"该标签由任务新建，forget 会留下未关闭的孤儿标签",
+				"用 browserctl close --session "+name+" 关闭临时标签；仅在用户明确要求保留该页时用 forget --keep-open",
+				details,
+			)
+			f.Next = &contract.NextAction{Op: "close", Args: map[string]any{"session": name}}
+			return f
+		}
+		st := rowState(row)
+		forgotten = &SessionInfo{
+			Session:   name,
+			Browser:   row.Browser.String,
+			Profile:   row.Profile.String,
+			Tab:       row.Tab.String,
+			State:     st["state"].(string),
+			Origin:    st["origin"].(string),
+			LastURL:   row.LastURL.String,
+			LastTitle: row.LastTitle.String,
+			Workspace: row.Workspace.String,
+		}
 		if row.Reason.Valid && row.Reason.String != "" {
 			_, err = db.Exec("UPDATE tabs SET scope=NULL,session=NULL,opened=0 WHERE id=?", row.ID)
 			return err
@@ -404,6 +431,10 @@ func ForgetSession(name string) error {
 		_, err = db.Exec("DELETE FROM tabs WHERE id=?", row.ID)
 		return err
 	})
+	if err != nil {
+		return nil, err
+	}
+	return forgotten, nil
 }
 
 func RemoveSession(name string) error {
@@ -780,7 +811,25 @@ func (t *Task) Acquire(cmd, session, workspace string, explicitBrowser string, r
 				return err
 			}
 			if ex != nil {
-				return contract.NewFailure("SESSION_EXISTS", "任务名已被占用", "用 go 在原标签导航，或改用其他任务名")
+				origin := "borrowed"
+				if ex.Opened != 0 {
+					origin = "opened"
+				}
+				details := map[string]any{"dispatched": false, "session": session, "origin": origin}
+				if ex.Tab.Valid && ex.Tab.String != "" {
+					details["tab"] = ex.Tab.String
+				}
+				if ex.LastURL.Valid && ex.LastURL.String != "" {
+					details["lastUrl"] = ex.LastURL.String
+				}
+				f := contract.NewFailure(
+					"SESSION_EXISTS",
+					"任务名已被占用",
+					"该会话已有绑定标签，连续浏览请用 browserctl go <url> --session "+session+" 复用原标签；仅需并行对照多页时才换新任务名",
+					details,
+				)
+				f.Next = &contract.NextAction{Op: "go", Args: map[string]any{"session": session}}
+				return f
 			}
 			res, err := db.Exec("INSERT INTO tabs (scope,session,pid) VALUES (?,?,?)", scope, session, pid)
 			if err != nil {

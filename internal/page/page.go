@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"math"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -32,8 +33,15 @@ func ResultOf(reply map[string]any) (map[string]any, error) {
 		if len(msg) > 320 {
 			msg = msg[:320]
 		}
+		if idx := strings.Index(msg, "INVALID_SELECTOR:"); idx >= 0 {
+			detail := strings.TrimSpace(msg[idx+len("INVALID_SELECTOR:"):])
+			if detail == "" {
+				detail = "CSS 选择器无效"
+			}
+			return nil, contract.NewFailure("INVALID_SELECTOR", detail, "检查 --target 或 --fields 中的 CSS 选择器（行本身可用 \".\" 或 \":scope\"，取属性用 CSS@attr）")
+		}
 		if strings.Contains(msg, "querySelector") || strings.Contains(msg, "not a valid selector") {
-			return nil, contract.NewFailure("INVALID_SELECTOR", "CSS 选择器无效", "请重新 snapshot")
+			return nil, contract.NewFailure("INVALID_SELECTOR", "CSS 选择器无效: "+msg, "检查 CSS 选择器语法或重新 snapshot")
 		}
 		return nil, contract.NewFailure("PAGE_ERROR", msg, "检查表达式或重新 snapshot")
 	}
@@ -90,12 +98,14 @@ func Guard(p map[string]any) (map[string]any, error) {
 		return nil, contract.NewFailure("NAVIGATING", "页面信息暂不可用", "等待后重新 snapshot")
 	}
 	if strings.HasPrefix(u, "chrome-error:") {
-		return nil, contract.NewFailure("LOAD_FAILED", "Chrome 未能载入网址", "请检查网址和网络")
+		f := contract.NewFailure("LOAD_FAILED", "Chrome 未能载入网址", "请检查网址和网络；若为偶发断连，可直接在同一会话用 reload 或 go <url> 重试（无需新建标签）")
+		f.Next = &contract.NextAction{Op: "reload"}
+		return nil, f
 	}
 	return p, nil
 }
 
-func Inspect(chrome *bridge.Chrome, condition, value string, offset, limit int, monitor, exact bool) (map[string]any, error) {
+func InspectRaw(chrome *bridge.Chrome, condition, value string, offset, limit int, monitor, exact bool) (map[string]any, error) {
 	if condition == "" {
 		condition = "ready"
 	}
@@ -104,6 +114,14 @@ func Inspect(chrome *bridge.Chrome, condition, value string, offset, limit int, 
 		return nil, err
 	}
 	m, _ := val.(map[string]any)
+	return m, nil
+}
+
+func Inspect(chrome *bridge.Chrome, condition, value string, offset, limit int, monitor, exact bool) (map[string]any, error) {
+	m, err := InspectRaw(chrome, condition, value, offset, limit, monitor, exact)
+	if err != nil {
+		return nil, err
+	}
 	return Guard(m)
 }
 
@@ -127,8 +145,25 @@ func WaitFor(chrome *bridge.Chrome, condition, value string, exact bool, previou
 	deadline := time.Now().Add(time.Duration(chrome.Timeout) * time.Second)
 	var last map[string]any
 	attempt := 0
+	prevIsErr := previous != nil && strings.HasPrefix(strOf(previous["url"]), "chrome-error:")
 	for {
-		p, err := Inspect(chrome, condition, value, 0, 0, false, exact)
+		var (
+			p   map[string]any
+			err error
+		)
+		if prevIsErr {
+			var raw map[string]any
+			raw, err = InspectRaw(chrome, condition, value, 0, 0, false, exact)
+			if err == nil {
+				if raw != nil && strings.HasPrefix(strOf(raw["url"]), "chrome-error:") && raw["origin"] == previous["origin"] {
+					err = contract.NewFailure("NAVIGATING", "正在从错误页重新导航", "")
+				} else {
+					p, err = Guard(raw)
+				}
+			}
+		} else {
+			p, err = Inspect(chrome, condition, value, 0, 0, false, exact)
+		}
 		if err != nil {
 			f := contract.AsFailure(err)
 			if f.Code != "NAVIGATING" && f.Code != "TAB_UNAVAILABLE" {
@@ -152,7 +187,78 @@ func WaitFor(chrome *bridge.Chrome, condition, value string, exact bool, previou
 	if last != nil {
 		details["page"] = Summary(last)
 	}
-	return nil, contract.NewFailure("TIMEOUT", "等待条件未满足", "先用 snapshot 检查当前状态，再决定是否继续", details)
+	return nil, contract.NewFailure("TIMEOUT", "等待条件未满足", "先用 read 或 snapshot 检查当前页面（--after 默认忽略大小写；若页面较慢可加 --timeout SEC）", details)
+}
+
+// WaitForNavigation waits for the document to become ready and then gives SPA pages a bounded
+// settle window (up to 4.5s) so client-rendered feeds/articles finish mounting before returning.
+// Once ready is satisfied, it never fails with TIMEOUT if settle heuristics don't trigger.
+func WaitForNavigation(chrome *bridge.Chrome, previous map[string]any) (map[string]any, error) {
+	start := time.Now()
+	p, err := WaitFor(chrome, "ready", "", false, previous)
+	if err != nil {
+		return nil, err
+	}
+	if strings.HasPrefix(strings.ToLower(strOf(p["url"])), "chrome:") {
+		return p, nil
+	}
+	if settled, _ := p["settled"].(bool); settled {
+		return p, nil
+	}
+
+	totalDeadline := start.Add(time.Duration(chrome.Timeout) * time.Second)
+	settleDeadline := time.Now().Add(4500 * time.Millisecond)
+	if totalDeadline.Before(settleDeadline) {
+		settleDeadline = totalDeadline
+	}
+
+	last := p
+	prevTitle := strOf(p["title"])
+	prevMainLen, _ := numOf(p["mainLen"])
+	stable := 0
+	attempt := 0
+
+	for {
+		rem := time.Until(settleDeadline)
+		if rem <= 0 {
+			return last, nil
+		}
+		time.Sleep(nextPollDelay(attempt+2, rem))
+		attempt++
+
+		cur, err := Inspect(chrome, "ready", "", 0, 0, false, false)
+		if err != nil {
+			f := contract.AsFailure(err)
+			if f.Code == "NAVIGATING" || f.Code == "TAB_UNAVAILABLE" {
+				continue
+			}
+			if f.Code == "NEEDS_HUMAN" || f.Code == "LOAD_FAILED" || f.Code == "DIALOG_OPEN" {
+				return nil, err
+			}
+			return last, nil
+		}
+		last = cur
+		if settled, _ := cur["settled"].(bool); settled {
+			return cur, nil
+		}
+		curTitle := strOf(cur["title"])
+		curMainLen, _ := numOf(cur["mainLen"])
+		hasSpinner, _ := cur["hasSpinner"].(bool)
+		if strOf(cur["ready"]) == "complete" && !hasSpinner {
+			if curTitle == prevTitle && curMainLen == prevMainLen {
+				stable++
+				if stable >= 2 {
+					return cur, nil
+				}
+			} else {
+				stable = 0
+			}
+		} else {
+			stable = 0
+		}
+		prevTitle = curTitle
+		prevMainLen = curMainLen
+	}
 }
 
 func DocumentKey(target store.Target, frame string, p map[string]any) string {
@@ -217,8 +323,34 @@ func indexAXNodes(nodes []any) map[string]map[string]any {
 	return byID
 }
 
+var (
+	reRelTimeCN    = regexp.MustCompile(`\d+\s*(?:秒钟?|分钟?|小时|天)\s*前`)
+	reRelTimeEN    = regexp.MustCompile(`(?i)\b\d+\s*(?:seconds?|secs?|minutes?|mins?|hours?|hrs?|days?)\s+ago\b`)
+	reRelTimeShort = regexp.MustCompile(`(?i)(^|[\s·•])\d+[smh]($|[\s·•])`)
+	reJustNow      = regexp.MustCompile(`(?i)(?:刚刚|\bjust now\b)`)
+	reFeedMetrics  = regexp.MustCompile(`(?i)\d[\d,.万亿kKmMbB]*\s*(?:次查看|次浏览|条回复|个回复|次转帖|次转发|次喜欢|个赞|次点赞|个书签|次收藏|views?|replies|reply|reposts?|retweets?|likes?|bookmarks?)`)
+)
+
+// normalizeSemanticName strips ticking relative timestamps (and live engagement counters on
+// social/feed articles) so refs on the same DOM node do not spuriously go stale seconds later.
+func normalizeSemanticName(raw any, isArticle bool) any {
+	s, ok := raw.(string)
+	if !ok || s == "" {
+		return raw
+	}
+	s = reRelTimeCN.ReplaceAllString(s, "<reltime>")
+	s = reRelTimeEN.ReplaceAllString(s, "<reltime>")
+	if isArticle {
+		s = reJustNow.ReplaceAllString(s, "<reltime>")
+		s = reRelTimeShort.ReplaceAllString(s, "${1}<reltime>${2}")
+		s = reFeedMetrics.ReplaceAllString(s, "<metric>")
+	}
+	return normalizeSpace(s)
+}
+
 func semanticKey(node map[string]any, byID map[string]map[string]any, internal bool) string {
-	sig := []any{axValRaw(node, "role"), axValRaw(node, "name")}
+	roleStr := strings.ToLower(axValStr(node, "role"))
+	sig := []any{axValRaw(node, "role"), normalizeSemanticName(axValRaw(node, "name"), roleStr == "article")}
 	if internal {
 		if desc := axValStr(node, "description"); desc != "" {
 			sig = append(sig, desc)
@@ -232,7 +364,7 @@ func semanticKey(node map[string]any, byID map[string]map[string]any, internal b
 		}
 		pr := strings.ToLower(axValStr(parent, "role"))
 		if pr == "row" || pr == "layouttablerow" || pr == "listitem" || pr == "article" || pr == "treeitem" {
-			sig = append(sig, parent["backendDOMNodeId"], axValRaw(parent, "name"))
+			sig = append(sig, parent["backendDOMNodeId"], normalizeSemanticName(axValRaw(parent, "name"), pr == "article"))
 			break
 		}
 		parentID, _ = parent["parentId"].(string)
@@ -380,10 +512,122 @@ func SliceInfo(offset, length, total int) map[string]any {
 	}
 }
 
+func elementHaystack(el map[string]any) string {
+	return strings.ToLower(strOf(el["name"]) + " " + strOf(el["role"]) + " " + strOf(el["description"]))
+}
+
+// filterElements matches snapshot controls using exact phrase -> all-words AND -> any-word OR
+// (ranked by distinct token hits), plus explicit `|` alternation.
+func filterElements(all []map[string]any, rawFilter string) ([]map[string]any, string) {
+	filter := strings.ToLower(strings.TrimSpace(rawFilter))
+	if filter == "" {
+		return all, ""
+	}
+	if strings.Contains(filter, "|") {
+		rawBranches := strings.Split(filter, "|")
+		var branches [][]string
+		for _, br := range rawBranches {
+			if toks := strings.Fields(br); len(toks) > 0 {
+				branches = append(branches, toks)
+			}
+		}
+		if len(branches) == 0 {
+			return all, ""
+		}
+		out := make([]map[string]any, 0, len(all))
+		for _, el := range all {
+			hay := elementHaystack(el)
+			for _, toks := range branches {
+				ok := true
+				for _, t := range toks {
+					if !strings.Contains(hay, t) {
+						ok = false
+						break
+					}
+				}
+				if ok {
+					out = append(out, el)
+					break
+				}
+			}
+		}
+		return out, "or"
+	}
+
+	tokens := strings.Fields(filter)
+	if len(tokens) <= 1 {
+		out := make([]map[string]any, 0, len(all))
+		for _, el := range all {
+			if strings.Contains(elementHaystack(el), filter) {
+				out = append(out, el)
+			}
+		}
+		return out, "exact"
+	}
+
+	var exactHits []map[string]any
+	for _, el := range all {
+		if strings.Contains(elementHaystack(el), filter) {
+			exactHits = append(exactHits, el)
+		}
+	}
+	if len(exactHits) > 0 {
+		return exactHits, "exact"
+	}
+
+	var allHits []map[string]any
+	for _, el := range all {
+		hay := elementHaystack(el)
+		ok := true
+		for _, t := range tokens {
+			if !strings.Contains(hay, t) {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			allHits = append(allHits, el)
+		}
+	}
+	if len(allHits) > 0 {
+		return allHits, "all"
+	}
+
+	type scored struct {
+		el    map[string]any
+		score int
+		idx   int
+	}
+	var anyHits []scored
+	for i, el := range all {
+		hay := elementHaystack(el)
+		hits := 0
+		for _, t := range tokens {
+			if strings.Contains(hay, t) {
+				hits++
+			}
+		}
+		if hits > 0 {
+			anyHits = append(anyHits, scored{el: el, score: hits, idx: i})
+		}
+	}
+	sort.SliceStable(anyHits, func(i, j int) bool {
+		if anyHits[i].score != anyHits[j].score {
+			return anyHits[i].score > anyHits[j].score
+		}
+		return anyHits[i].idx < anyHits[j].idx
+	})
+	out := make([]map[string]any, 0, len(anyHits))
+	for _, s := range anyHits {
+		out = append(out, s.el)
+	}
+	return out, "any"
+}
+
 func Snapshot(chrome *bridge.Chrome, opts map[string]any) (map[string]any, error) {
 	offset := intOpt(opts, "offset", 0)
 	limit := intOpt(opts, "limit", 60)
-	filter := strings.ToLower(strOf(opts["filter"]))
+	filter := strOf(opts["filter"])
 	viewport := boolOpt(opts, "viewport")
 	changes := boolOpt(opts, "changes")
 
@@ -429,17 +673,7 @@ func Snapshot(chrome *bridge.Chrome, opts map[string]any) (map[string]any, error
 	internal := contract.NormalizeInternalURL(strOf(p["url"])) != ""
 	all := ExtractElements(treeNodes, docKey, internal, selectOpts)
 
-	filtered := make([]map[string]any, 0, len(all))
-	for _, el := range all {
-		if filter == "" {
-			filtered = append(filtered, el)
-			continue
-		}
-		hay := strings.ToLower(strOf(el["name"]) + " " + strOf(el["role"]) + " " + strOf(el["description"]))
-		if strings.Contains(hay, filter) {
-			filtered = append(filtered, el)
-		}
-	}
+	filtered, filterMode := filterElements(all, filter)
 
 	// Fast batched viewport filtering! Uses extension's parallel batchBoxModels when available,
 	// or batches DOM.getBoxModel into chunks via chrome.Sequence (1-2 IPC hops instead of 200!).
@@ -551,6 +785,9 @@ func Snapshot(chrome *bridge.Chrome, opts map[string]any) (map[string]any, error
 		"text_has_more": int(totalText) > len([]rune(textVal)),
 		"elements":      items,
 	}
+	if filterMode == "any" {
+		out["filter_mode"] = "any"
+	}
 	if unchanged {
 		out["outcome"] = "unchanged"
 	} else if len(structures) > 0 {
@@ -597,7 +834,9 @@ func Navigate(chrome *bridge.Chrome, cmd, url string, before map[string]any) (ma
 			return nil, err
 		}
 		if et := strOf(res["errorText"]); et != "" {
-			return nil, contract.NewFailure("LOAD_FAILED", et, "请检查网址和网络")
+			f := contract.NewFailure("LOAD_FAILED", et, "请检查网址和网络；若为偶发断连，可直接在同一会话用 reload 或 go <url> 重试（无需新建标签）")
+			f.Next = &contract.NextAction{Op: "reload"}
+			return nil, f
 		}
 		if dl, _ := res["isDownload"].(bool); dl {
 			return map[string]any{"downloadStarted": true}, nil
@@ -622,7 +861,7 @@ func Navigate(chrome *bridge.Chrome, cmd, url string, before map[string]any) (ma
 			return nil, err
 		}
 	}
-	after, err := WaitFor(chrome, "ready", "", false, previous)
+	after, err := WaitForNavigation(chrome, previous)
 	if err != nil {
 		return nil, err
 	}

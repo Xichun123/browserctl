@@ -276,7 +276,7 @@ func SelectPointer(root any, pointer string) (any, error) {
 			}
 			cur = node[idx]
 		default:
-			return nil, contract.NewFailure("FIELD_NOT_FOUND", "JSON 路径无法继续展开: "+pointer, "")
+			return nil, contract.NewFailure("FIELD_NOT_FOUND", "JSON 路径无法继续展开: "+pointer, "先用 network analyze 查看合法的 JSON Pointer 路径")
 		}
 	}
 	return cur, nil
@@ -400,7 +400,7 @@ func fetchBody(chrome *bridge.Chrome, hasDetails bool, row map[string]any) (any,
 		}
 	}
 	if b, _ := res["tooLarge"].(bool); b {
-		return nil, false, contract.NewFailure("TOO_LARGE", "正文超过读取上限", "")
+		return nil, false, contract.NewFailure("TOO_LARGE", "正文超过读取上限", "单次响应超过缓存上限，无法直接读取正文；可缩小页面筛选条件或改用页面自带导出")
 	}
 	bodyStr, okStr := res["body"].(string)
 	b64, _ := res["base64Encoded"].(bool)

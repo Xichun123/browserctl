@@ -107,6 +107,7 @@ export class NetworkLog {
 }
 
 export async function network(state, { action, id }, send) {
+  const alreadyRecording = Boolean(state.network)
   if (action === 'start' && !state.network) {
     state.network = new NetworkLog(send)
     try { await send('Network.enable', options) } catch (e) { delete state.network; throw e }
@@ -116,7 +117,8 @@ export async function network(state, { action, id }, send) {
     await send('Network.disable')
   }
   const log = state.network
-  if (action === 'start' || action === 'stop') return { recording: !!log, streams: true, requestDetails: true }
+  if (action === 'start') return { recording: !!log, alreadyRecording, streams: true, requestDetails: true, since: Date.now() / 1000 }
+  if (action === 'stop') return { recording: !!log, streams: true, requestDetails: true }
   if (!log) throw failure('NOT_RECORDING', '请先执行 network start')
   if (action === 'clear') { log.clear(); return { cleared: true } }
   if (action === 'messages') return { messages: log.messages, dropped: log.droppedMessages, streamsUnavailable: log.streams.unavailable, streamIssue: log.streams.issue }

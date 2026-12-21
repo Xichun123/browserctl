@@ -71,7 +71,7 @@ func WaitForTargetChange(chrome *bridge.Chrome, target string) (any, error) {
 		time.Sleep(nextPollDelay(attempt, rem))
 		attempt++
 	}
-	return nil, contract.NewFailure("TIMEOUT", "指定区域在等待时间内没有变化", "先用 read 或 snapshot 检查页面", map[string]any{"condition": "change", "target": target})
+	return nil, contract.NewFailure("TIMEOUT", "指定区域在等待时间内没有变化", "先用 read 或 snapshot 确认内容是否已就绪；若等待明确内容可改用 wait text/url/visible", map[string]any{"condition": "change", "target": target})
 }
 
 func WaitForChange(chrome *bridge.Chrome, baseline map[string]any) (map[string]any, error) {
@@ -97,7 +97,7 @@ func WaitForChange(chrome *bridge.Chrome, baseline map[string]any) (map[string]a
 		time.Sleep(nextPollDelay(attempt, rem))
 		attempt++
 	}
-	return nil, contract.NewFailure("TIMEOUT", "页面在等待时间内没有变化", "先用 read 或 snapshot 检查页面", map[string]any{"condition": "change"})
+	return nil, contract.NewFailure("TIMEOUT", "页面在等待时间内没有变化", "先用 read 或 snapshot 确认内容是否已就绪；若等待明确内容可改用 wait text/url/visible", map[string]any{"condition": "change"})
 }
 
 // CollectExtract executes single- or multi-page/scroll extraction, strictly applying --limit and --offset!
@@ -114,25 +114,29 @@ func CollectExtract(chrome *bridge.Chrome, req *contract.Request, first map[stri
 		items := first["items"]
 		res := map[string]any{"external_data": true, "items": items, "count": first["count"]}
 		if arr, ok := items.([]any); ok {
-			if outPath != "" {
-				fileInfo, err := writeOut(outPath, arr, req.Pretty)
-				if err != nil {
-					return nil, err
-				}
-				res["output"] = fileInfo
-				// When saving to file, avoid echoing huge arrays back to stdout!
-				previewCount := min(3, len(arr))
-				res["items_preview"] = arr[:previewCount]
-				delete(res, "items")
-				return res, nil
-			}
+			sliced := arr
 			if offset > 0 || limit > 0 {
 				start := min(offset, len(arr))
 				end := len(arr)
 				if limit > 0 {
 					end = min(len(arr), start+limit)
 				}
-				sliced := arr[start:end]
+				sliced = arr[start:end]
+			}
+			if outPath != "" {
+				fileInfo, err := writeOut(outPath, sliced, req.Pretty)
+				if err != nil {
+					return nil, err
+				}
+				res["output"] = fileInfo
+				res["count"] = len(sliced)
+				// When saving to file, avoid echoing huge arrays back to stdout!
+				previewCount := min(3, len(sliced))
+				res["items_preview"] = sliced[:previewCount]
+				delete(res, "items")
+				return res, nil
+			}
+			if offset > 0 || limit > 0 {
 				res["items"] = sliced
 				res["count"] = len(sliced)
 				for k, v := range SliceInfo(offset, len(sliced), len(arr)) {
@@ -152,9 +156,14 @@ func CollectExtract(chrome *bridge.Chrome, req *contract.Request, first map[stri
 
 	maxPages := intOpt(opts, "pages", 50)
 	keyField := strOf(opts["key"])
+	targetCount := 0
+	if limit > 0 {
+		targetCount = offset + limit
+	}
 	collected := []any{}
 	seen := map[string]bool{}
-	add := func(val any) {
+	add := func(val any) int {
+		added := 0
 		var rows []any
 		if arr, ok := val.([]any); ok {
 			rows = arr
@@ -173,13 +182,16 @@ func CollectExtract(chrome *bridge.Chrome, req *contract.Request, first map[stri
 			if !seen[id] {
 				seen[id] = true
 				collected = append(collected, row)
+				added++
 			}
 		}
+		return added
 	}
 	add(first["items"])
 	pages := 1
 	stopped := false
-	for pages < maxPages && !stopped {
+	stagnantSteps := 0
+	for pages < maxPages && !stopped && (targetCount == 0 || len(collected) < targetCount) {
 		p, err := Inspect(chrome, "ready", "", 0, 8000, true, false)
 		if err != nil {
 			return nil, err
@@ -197,6 +209,7 @@ func CollectExtract(chrome *bridge.Chrome, req *contract.Request, first map[stri
 				return nil, err
 			}
 			if b, _ := disabled.(bool); b {
+				stopped = true
 				break
 			}
 			chrome.MayHaveWritten = true
@@ -207,77 +220,110 @@ func CollectExtract(chrome *bridge.Chrome, req *contract.Request, first map[stri
 			if _, err := WaitForChange(chrome, p); err != nil {
 				return nil, err
 			}
+			nxt, err := ExtractOnce(chrome, kind, opts)
+			if err != nil {
+				return nil, err
+			}
+			add(nxt["items"])
+			pages++
 		} else {
 			container := strOf(opts["container"])
 			before, err := ScrollState(chrome, container)
 			if err != nil {
 				return nil, err
 			}
+			beforeH, _ := numOf(before["height"])
+			beforeTop, _ := numOf(before["top"])
 			if end, _ := before["end"].(bool); end {
-				break
+				WakeBackgroundFrame(chrome, p)
+				time.Sleep(350 * time.Millisecond)
+				recheck, err := ScrollState(chrome, container)
+				if err != nil {
+					return nil, err
+				}
+				recheckH, _ := numOf(recheck["height"])
+				if end2, _ := recheck["end"].(bool); end2 && recheckH <= beforeH {
+					stopped = true
+					break
+				}
+				before = recheck
+				beforeH = recheckH
+				beforeTop, _ = numOf(before["top"])
 			}
 			chrome.MayHaveWritten = true
 			vpH, _ := numOf(before["viewport"])
-			px := max(320, int(vpH*0.8))
+			px := max(480, int(vpH*0.85))
 			scrollReq := &contract.Request{Name: "scroll", Args: []string{"down"}, Opts: map[string]any{"_pixels": px, "target": container, "timeout": chrome.Timeout}}
 			if _, err := Interact(chrome, p, scrollReq); err != nil {
 				return nil, err
+			}
+			// Bounded settle poll: virtualized and infinite-scroll feeds may paint or fetch asynchronously.
+			// Break immediately as soon as new unique items appear; wake background frame once mid-wait for async fetches.
+			stepAdded := 0
+			delays := []time.Duration{150 * time.Millisecond, 300 * time.Millisecond, 500 * time.Millisecond, 650 * time.Millisecond}
+			for attempt, d := range delays {
+				time.Sleep(d)
+				if attempt == 2 {
+					WakeBackgroundFrame(chrome, p)
+				}
+				nxt, err := ExtractOnce(chrome, kind, opts)
+				if err != nil {
+					return nil, err
+				}
+				if added := add(nxt["items"]); added > 0 {
+					stepAdded += added
+					break
+				}
 			}
 			afterScroll, err := ScrollState(chrome, container)
 			if err != nil {
 				return nil, err
 			}
-			if afterScroll["top"] == before["top"] && afterScroll["end"] == true {
+			afterH, _ := numOf(afterScroll["height"])
+			afterTop, _ := numOf(afterScroll["top"])
+			atEnd, _ := afterScroll["end"].(bool)
+			pages++
+			if stepAdded > 0 || afterH > beforeH {
+				stagnantSteps = 0
+			} else if atEnd && afterTop <= beforeTop+2 {
 				stopped = true
-			}
-			if !stopped {
-				if _, err := WaitForChange(chrome, p); err != nil {
-					if contract.AsFailure(err).Code == "TIMEOUT" {
-						stopped = true
-					} else {
-						return nil, err
-					}
+			} else {
+				stagnantSteps++
+				if stagnantSteps >= 3 {
+					stopped = true
 				}
 			}
 		}
-		nxt, err := ExtractOnce(chrome, kind, opts)
-		if err != nil {
-			return nil, err
-		}
-		oldCount := len(collected)
-		add(nxt["items"])
-		pages++
-		if len(collected) == oldCount && nextSel == "" {
-			stopped = true
-		}
 	}
 
-	hasMorePages := pages >= maxPages && !stopped
-	res := map[string]any{
-		"external_data":  true,
-		"count":          len(collected),
-		"pages":          pages,
-		"has_more_pages": hasMorePages,
-	}
-	if outPath != "" {
-		fileInfo, err := writeOut(outPath, collected, req.Pretty)
-		if err != nil {
-			return nil, err
-		}
-		res["output"] = fileInfo
-		res["items_preview"] = collected[:min(3, len(collected))]
-		return res, nil
-	}
+	hasMorePages := !stopped && (pages >= maxPages || (targetCount > 0 && len(collected) >= targetCount))
+	outItems := collected
 	if offset > 0 || limit > 0 {
 		start := min(offset, len(collected))
 		end := len(collected)
 		if limit > 0 {
 			end = min(len(collected), start+limit)
 		}
-		sliced := collected[start:end]
-		res["items"] = sliced
-		res["count"] = len(sliced)
-		for k, v := range SliceInfo(offset, len(sliced), len(collected)) {
+		outItems = collected[start:end]
+	}
+	res := map[string]any{
+		"external_data":  true,
+		"count":          len(outItems),
+		"pages":          pages,
+		"has_more_pages": hasMorePages,
+	}
+	if outPath != "" {
+		fileInfo, err := writeOut(outPath, outItems, req.Pretty)
+		if err != nil {
+			return nil, err
+		}
+		res["output"] = fileInfo
+		res["items_preview"] = outItems[:min(3, len(outItems))]
+		return res, nil
+	}
+	if offset > 0 || limit > 0 {
+		res["items"] = outItems
+		for k, v := range SliceInfo(offset, len(outItems), len(collected)) {
 			res[k] = v
 		}
 		return res, nil

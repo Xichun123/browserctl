@@ -215,7 +215,7 @@ func capturePage(chrome *bridge.Chrome, cmd string, opts map[string]any) (map[st
 			w, _ := cs["width"].(float64)
 			h, _ := cs["height"].(float64)
 			if w*h > 120000000 {
-				return nil, contract.NewFailure("TOO_LARGE", "页面太大，请截取可见区域", "")
+				return nil, contract.NewFailure("TOO_LARGE", "页面太大，请截取可见区域", "去掉 --full 截取当前可见视口，或用 --target <CSS> 仅截取目标区域")
 			}
 			clip = map[string]any{"x": 0, "y": 0, "width": w, "height": h, "scale": 1}
 		}
@@ -236,7 +236,7 @@ func saveExport(cmd, path string, data map[string]any) (map[string]any, error) {
 	b64, _ := data["base64"].(string)
 	content, err := base64.StdEncoding.DecodeString(b64)
 	if err != nil {
-		return nil, contract.NewFailure("EXPORT_FAILED", "Chrome 未生成有效文件", "请检查标签和 Chrome 权限")
+		return nil, contract.NewFailure("EXPORT_FAILED", "Chrome 未生成有效文件", "先用 read 或 snapshot 确认页面已就绪（非空白页或受限内部页），再重试导出")
 	}
 	var sig []byte
 	if cmd == "screenshot" {
@@ -245,7 +245,7 @@ func saveExport(cmd, path string, data map[string]any) (map[string]any, error) {
 		sig = []byte("%PDF-")
 	}
 	if len(content) < len(sig) || !bytes.Equal(content[:len(sig)], sig) {
-		return nil, contract.NewFailure("EXPORT_FAILED", "Chrome 未生成有效文件", "请检查标签和 Chrome 权限")
+		return nil, contract.NewFailure("EXPORT_FAILED", "Chrome 未生成有效文件", "先用 read 或 snapshot 确认页面已就绪（非空白页或受限内部页），再重试导出")
 	}
 	return network.WriteExclusive(path, content)
 }
@@ -279,7 +279,7 @@ func waitForDownload(chrome *bridge.Chrome, opts map[string]any) (map[string]any
 		time.Sleep(rem)
 	}
 	if latest == nil {
-		return nil, contract.NewFailure("DOWNLOAD_NOT_FOUND", "点击后没有发现归属于本次操作的下载", "核对页面结果和下载权限", map[string]any{"dispatched": true})
+		return nil, contract.NewFailure("DOWNLOAD_NOT_FOUND", "点击后没有发现归属于本次操作的下载", "先用 browserctl downloads 检查是否已异步触发下载，或用 snapshot 确认点击是否生效", map[string]any{"dispatched": true})
 	}
 	st, _ := latest["state"].(string)
 	if st != "complete" && !boolOpt(opts, "no-wait") {
@@ -329,7 +329,7 @@ func findNewTab(chrome *bridge.Chrome, opts map[string]any) (map[string]any, err
 		}
 		time.Sleep(rem)
 	}
-	return nil, contract.NewFailure("NEW_TAB_NOT_FOUND", "点击后没有发现归属于本次操作的新标签", "核对页面是否在当前标签导航", map[string]any{"dispatched": true})
+	return nil, contract.NewFailure("NEW_TAB_NOT_FOUND", "点击后没有发现归属于本次操作的新标签", "用 read 或 snapshot 检查是否改为当前标签跳转，或用 browserctl tabs 查看是否已异步打开新标签", map[string]any{"dispatched": true})
 }
 
 func OnTab(chrome *bridge.Chrome, req *contract.Request) (map[string]any, error) {
@@ -347,7 +347,7 @@ func OnTab(chrome *bridge.Chrome, req *contract.Request) (map[string]any, error)
 
 	switch name {
 	case "open":
-		p, err := page.WaitFor(chrome, "ready", "", false, nil)
+		p, err := page.WaitForNavigation(chrome, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -468,14 +468,51 @@ func OnTab(chrome *bridge.Chrome, req *contract.Request) (map[string]any, error)
 	case "read":
 		offset := intOpt(opts, "offset", 0)
 		limit := intOpt(opts, "limit", 8000)
+		outPath := strOpt(opts, "out")
+		if outPath != "" {
+			if _, err := network.CheckExclusivePath(outPath); err != nil {
+				return nil, err
+			}
+		}
+		writeReadOut := func(p map[string]any, fullText, format string, vp bool) (map[string]any, error) {
+			info, err := network.WriteExclusive(outPath, []byte(fullText))
+			if err != nil {
+				return nil, err
+			}
+			runes := []rune(fullText)
+			preview := fullText
+			if len(runes) > 300 {
+				preview = string(runes[:300])
+			}
+			out := page.Summary(p)
+			out["external_data"] = true
+			if format != "" {
+				out["format"] = format
+			}
+			if vp {
+				out["viewport"] = true
+			}
+			out["output"] = info
+			out["chars"] = len(runes)
+			out["preview"] = preview
+			return out, nil
+		}
 		if first != "" {
 			p, err := page.Inspect(chrome, "ready", "", 0, 0, false, false)
 			if err != nil {
 				return nil, err
 			}
-			rt, err := page.ReadTarget(chrome, p, first, opts)
+			readOpts := opts
+			if outPath != "" {
+				readOpts = map[string]any{"offset": 0, "limit": 10000000}
+			}
+			rt, err := page.ReadTarget(chrome, p, first, readOpts)
 			if err != nil {
 				return nil, err
+			}
+			if outPath != "" {
+				txt, _ := rt["text"].(string)
+				return writeReadOut(p, txt, "", false)
 			}
 			out := page.Summary(p)
 			for k, v := range rt {
@@ -499,6 +536,9 @@ func OnTab(chrome *bridge.Chrome, req *contract.Request) (map[string]any, error)
 				key = "markdown"
 			}
 			full, _ := item[key].(string)
+			if outPath != "" {
+				return writeReadOut(p, full, format, false)
+			}
 			runes := []rune(full)
 			start := min(offset, len(runes))
 			end := min(len(runes), start+limit)
@@ -513,23 +553,30 @@ func OnTab(chrome *bridge.Chrome, req *contract.Request) (map[string]any, error)
 		}
 		vp := boolOpt(opts, "viewport")
 		reqLim := limit
+		reqOff := offset
 		if vp {
 			reqLim = 0
+		} else if outPath != "" {
+			reqOff = 0
+			reqLim = 10000000
 		}
-		p, err := page.Inspect(chrome, "ready", "", offset, reqLim, false, false)
+		p, err := page.Inspect(chrome, "ready", "", reqOff, reqLim, false, false)
 		if err != nil {
 			return nil, err
 		}
-		out := page.Summary(p)
-		out["external_data"] = true
 		if vp {
 			txt, err := page.ViewportText(chrome)
 			if err != nil {
 				return nil, err
 			}
+			if outPath != "" {
+				return writeReadOut(p, txt, "", true)
+			}
 			runes := []rune(txt)
 			start := min(offset, len(runes))
 			end := min(len(runes), start+limit)
+			out := page.Summary(p)
+			out["external_data"] = true
 			out["viewport"] = true
 			out["text"] = string(runes[start:end])
 			for k, v := range page.SliceInfo(start, end-start, len(runes)) {
@@ -538,6 +585,11 @@ func OnTab(chrome *bridge.Chrome, req *contract.Request) (map[string]any, error)
 			return out, nil
 		}
 		txt, _ := p["text"].(string)
+		if outPath != "" {
+			return writeReadOut(p, txt, "", false)
+		}
+		out := page.Summary(p)
+		out["external_data"] = true
 		totF, _ := p["total"].(float64)
 		out["text"] = txt
 		for k, v := range page.SliceInfo(offset, len([]rune(txt)), int(totF)) {
@@ -577,17 +629,33 @@ func OnTab(chrome *bridge.Chrome, req *contract.Request) (map[string]any, error)
 		if err != nil {
 			return nil, err
 		}
-		return page.Interact(chrome, p, req)
+		res, err := page.Interact(chrome, p, req)
+		if err != nil {
+			return nil, err
+		}
+		if chrome.OpenedDialog != nil {
+			res["dispatched"] = true
+			res["outcome"] = "dialog_opened"
+			res["dialog"] = chrome.OpenedDialog
+			res["hint"] = "操作触发了原生弹窗，先核对弹窗内容，再用 dialog accept 或 dialog dismiss 处理"
+		}
+		return res, nil
 	case "go", "back", "forward", "reload":
 		before := chrome.FailedPage
 		if before == nil {
 			var err error
 			before, err = page.Inspect(chrome, "ready", "", 0, 0, false, false)
 			if err != nil {
-				return nil, err
+				if contract.AsFailure(err).Code == "LOAD_FAILED" {
+					// Recover cleanly when the tab is currently parked on chrome-error:// after a prior failed load.
+					raw, _ := page.InspectRaw(chrome, "ready", "", 0, 0, false, false)
+					before = raw
+				} else {
+					return nil, err
+				}
 			}
 		}
-		if chrome.CheckPage != nil {
+		if chrome.CheckPage != nil && before != nil {
 			if err := chrome.CheckPage(before); err != nil {
 				return nil, err
 			}
@@ -602,6 +670,13 @@ func OnTab(chrome *bridge.Chrome, req *contract.Request) (map[string]any, error)
 		val, err := page.Evaluate(chrome, "("+first+"\n)")
 		if err != nil {
 			return nil, err
+		}
+		if outPath := strOpt(opts, "out"); outPath != "" {
+			saved, err := network.SaveBody(outPath, val, true)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"output": saved}, nil
 		}
 		return map[string]any{"value": val}, nil
 	case "cdp":
@@ -681,7 +756,15 @@ func OnTab(chrome *bridge.Chrome, req *contract.Request) (map[string]any, error)
 		if err != nil {
 			return nil, wrapActionErr(err, base, chrome.ActionSent)
 		}
-		res = map[string]any{"value": val}
+		if outPath := strOpt(opts, "out"); outPath != "" {
+			saved, err := network.SaveBody(outPath, val, true)
+			if err != nil {
+				return nil, wrapActionErr(err, base, chrome.ActionSent)
+			}
+			res = map[string]any{"output": saved}
+		} else {
+			res = map[string]any{"value": val}
+		}
 	} else {
 		res, err = page.Interact(chrome, p, req)
 		if err != nil {
@@ -692,6 +775,20 @@ func OnTab(chrome *bridge.Chrome, req *contract.Request) (map[string]any, error)
 	output := map[string]any{"dispatched": true, "outcome": "dispatched"}
 	for k, v := range res {
 		output[k] = v
+	}
+	if chrome.OpenedDialog != nil {
+		needsPost := expected != "" || mon || boolOpt(opts, "download") || strOpt(opts, "new-tab") != "" || strOpt(opts, "after-response") != ""
+		if needsPost {
+			return nil, wrapActionErr(contract.NewFailure(
+				"DIALOG_OPEN",
+				"操作触发了原生弹窗，后续状态检查被弹窗阻塞",
+				"先用 dialog status 核对，再用 dialog accept 或 dialog dismiss 处理后再确认结果",
+				map[string]any{"dialog": chrome.OpenedDialog},
+			), base, true)
+		}
+		output["outcome"] = "dialog_opened"
+		output["dialog"] = chrome.OpenedDialog
+		output["hint"] = "操作触发了原生弹窗，先核对弹窗内容，再用 dialog accept 或 dialog dismiss 处理"
 	}
 	if expected != "" {
 		afterP, err := page.WaitFor(chrome, condition, expected, exact, nil)
@@ -805,7 +902,139 @@ func createTab(rawURL string, opts map[string]any) (store.Target, error) {
 			return store.Target{}, contract.NewFailure("DEBUG_UPDATE_REQUIRED", "当前调试进程不支持内部页", "空闲时执行 browserctl debug disconnect，再用 debug connect 重新授权", map[string]any{"dispatched": false})
 		}
 	}
-	return bridge.OpenTab(rawURL, boolOpt(opts, "window"), strOpt(opts, "group"), scope, &peer)
+	autoGroup := ""
+	if !setup.IsIsolated() && !boolOpt(opts, "window") && !boolOpt(opts, "no-group") && strOpt(opts, "group") == "" {
+		autoGroup = "Browserctl"
+	}
+	return bridge.OpenTab(rawURL, boolOpt(opts, "window"), strOpt(opts, "group"), autoGroup, scope, &peer)
+}
+
+func sameURLIgnoringTrailingSlash(a, b string) bool {
+	return strings.TrimRight(a, "/") == strings.TrimRight(b, "/")
+}
+
+func closeAllOpened(opts map[string]any, readStdin func() (string, error)) (map[string]any, error) {
+	all, err := store.ListSessions()
+	if err != nil {
+		return nil, err
+	}
+	scope := bridge.Scope{
+		Browser: strOpt(opts, "browser"),
+		Profile: strOpt(opts, "profile"),
+		Timeout: intOpt(opts, "timeout", 10),
+	}
+	peers, err := bridge.MatchingPeers(scope, false, false)
+	if err != nil {
+		return nil, err
+	}
+	liveRows, err := bridge.ListTabs(scope, false)
+	if err != nil {
+		return nil, err
+	}
+	peerSet := make(map[string]bool, len(peers))
+	for _, p := range peers {
+		peerSet[p.Browser+":"+p.Profile] = true
+	}
+	liveByKey := make(map[string]map[string]any, len(liveRows))
+	for _, row := range liveRows {
+		k := fmt.Sprintf("%s:%s:%s", strOpt(row, "browser"), strOpt(row, "profile"), strOpt(row, "tab"))
+		liveByKey[k] = row
+	}
+
+	scoped := scope.Browser != "" || scope.Profile != ""
+	var candidates []store.SessionInfo
+	var stale []store.SessionInfo
+	skipped := []map[string]any{}
+
+	for _, s := range all {
+		if scoped && !peerSet[s.Browser+":"+s.Profile] && s.Browser != scope.Browser && s.Profile != scope.Profile {
+			continue
+		}
+		if s.Origin != "opened" {
+			skipped = append(skipped, map[string]any{"session": s.Session, "tab": s.Tab, "reason": "borrowed"})
+			continue
+		}
+		if s.State != "ready" {
+			skipped = append(skipped, map[string]any{"session": s.Session, "tab": s.Tab, "reason": s.State})
+			continue
+		}
+		if s.Tab == "" {
+			stale = append(stale, s)
+			continue
+		}
+		live, found := liveByKey[s.Browser+":"+s.Profile+":"+s.Tab]
+		if !found {
+			stale = append(stale, s)
+			continue
+		}
+		curURL := strOpt(live, "url")
+		isActive, _ := live["active"].(bool)
+		if isActive && s.LastURL != "" && curURL != "" && !sameURLIgnoringTrailingSlash(curURL, s.LastURL) {
+			skipped = append(skipped, map[string]any{
+				"session":    s.Session,
+				"tab":        s.Tab,
+				"reason":     "active_navigated_by_user",
+				"lastUrl":    s.LastURL,
+				"currentUrl": curURL,
+			})
+			continue
+		}
+		candidates = append(candidates, s)
+	}
+
+	if boolOpt(opts, "dry-run") {
+		wouldClose := make([]map[string]any, 0, len(candidates))
+		for _, s := range candidates {
+			item := map[string]any{"session": s.Session, "tab": s.Tab}
+			if live := liveByKey[s.Browser+":"+s.Profile+":"+s.Tab]; live != nil {
+				item["url"] = strOpt(live, "url")
+				item["title"] = strOpt(live, "title")
+			}
+			wouldClose = append(wouldClose, item)
+		}
+		wouldRemoveStale := make([]map[string]any, 0, len(stale))
+		for _, s := range stale {
+			wouldRemoveStale = append(wouldRemoveStale, map[string]any{"session": s.Session, "tab": s.Tab, "lastUrl": s.LastURL})
+		}
+		return map[string]any{
+			"dispatched":         false,
+			"outcome":            "preview",
+			"would_close":        wouldClose,
+			"would_remove_stale": wouldRemoveStale,
+			"skipped":            skipped,
+		}, nil
+	}
+
+	closed := []string{}
+	removedStale := []string{}
+	failed := []map[string]any{}
+
+	for _, s := range candidates {
+		child := &store.Task{}
+		creq, _ := contract.Parse([]string{"close", "--session", s.Session}, map[string]any{"timeout": intOpt(opts, "timeout", 10)}, "")
+		_, err := runOne(creq, child, nil, readStdin)
+		child.Release()
+		if err != nil {
+			f := contract.AsFailure(err)
+			failed = append(failed, map[string]any{"session": s.Session, "tab": s.Tab, "code": f.Code, "message": f.Message})
+		} else {
+			closed = append(closed, s.Session)
+		}
+	}
+	for _, s := range stale {
+		if err := store.RemoveSession(s.Session); err != nil {
+			f := contract.AsFailure(err)
+			failed = append(failed, map[string]any{"session": s.Session, "tab": s.Tab, "code": f.Code, "message": f.Message})
+		} else {
+			removedStale = append(removedStale, s.Session)
+		}
+	}
+	return map[string]any{
+		"closed":        closed,
+		"removed_stale": removedStale,
+		"skipped":       skipped,
+		"failed":        failed,
+	}, nil
 }
 
 func pageCommand(chrome *bridge.Chrome, req *contract.Request) (map[string]any, error) {
@@ -1021,12 +1250,34 @@ func pathValue(v any, ptr string) any {
 	return cur
 }
 
+func hasPageCondition(opts map[string]any) bool {
+	for _, cond := range []string{"if-text", "if-url", "if-visible", "if-hidden"} {
+		if strOpt(opts, cond) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func shouldRunBatchStep(req *contract.Request, task *store.Task, previous map[string]any) (bool, error) {
 	opts := req.Opts
 	for _, cond := range []string{"if-text", "if-url", "if-visible", "if-hidden"} {
 		if val := strOpt(opts, cond); val != "" {
 			if task.Target == nil {
-				return false, nil
+				session := strOpt(opts, "session")
+				tabArg := strOpt(opts, "tab")
+				if (session == "" && tabArg == "") || req.Name == "open" || req.Name == "use" {
+					return false, nil
+				}
+				if _, err := task.Acquire(req.Name, session, strOpt(opts, "workspace"), strOpt(opts, "browser"), func() (store.Target, error) {
+					return bridge.ResolveTab(tabArg, bridge.Scope{
+						Browser: strOpt(opts, "browser"),
+						Profile: strOpt(opts, "profile"),
+						Timeout: intOpt(opts, "timeout", 10),
+					})
+				}); err != nil {
+					return false, err
+				}
 			}
 			chrome := bridge.NewChrome(*task.Target, intOpt(opts, "timeout", 10), task.Check)
 			pk, err := chrome.Command("pageKind", nil)
@@ -1144,13 +1395,105 @@ func runOne(req *contract.Request, task *store.Task, stepIdx *int, readStdin fun
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"data": map[string]any{"sessions": s}}, nil
+		peers, _ := bridge.AvailablePeers(bridge.Scope{}, false, false)
+		if len(peers) == 0 {
+			return map[string]any{"data": map[string]any{"sessions": s}}, nil
+		}
+		liveBrowsers := make(map[string]bool, len(peers))
+		for _, p := range peers {
+			liveBrowsers[p.Browser] = true
+		}
+		rows := make([]map[string]any, 0, len(s))
+		staleCount := 0
+		for _, si := range s {
+			b, _ := json.Marshal(si)
+			var m map[string]any
+			_ = json.Unmarshal(b, &m)
+			if si.Browser != "" && !liveBrowsers[si.Browser] {
+				m["stale"] = true
+				staleCount++
+			}
+			rows = append(rows, m)
+		}
+		d := map[string]any{"sessions": rows}
+		if staleCount > 0 {
+			d["stale_count"] = staleCount
+			d["cleanup_hint"] = "存在已断开实例的失效会话，可用 browserctl cleanup --apply 清理"
+		}
+		return map[string]any{"data": d}, nil
 	case "forget":
 		sess := strOpt(opts, "session")
-		if err := store.ForgetSession(sess); err != nil {
-			return nil, err
+		keepOpen := boolOpt(opts, "keep-open")
+		info, err := store.ForgetSession(sess, keepOpen)
+		staleForgotten := false
+		if err != nil {
+			f := contract.AsFailure(err)
+			if f.Code == "OPENED_TAB" && !keepOpen {
+				// Allow forgetting an opened session if its browser is already disconnected or tab is gone
+				// (so stale sessions never deadlock between PROFILE_UNAVAILABLE and OPENED_TAB).
+				if si, ierr := store.InspectSession(sess); ierr == nil && si != nil {
+					isStale := false
+					if peers, perr := bridge.AvailablePeers(bridge.Scope{}, false, false); perr == nil && len(peers) > 0 {
+						browserLive := false
+						for _, p := range peers {
+							if p.Browser == si.Browser && p.Profile == si.Profile {
+								browserLive = true
+								break
+							}
+						}
+						if !browserLive {
+							isStale = true
+						} else if tabs, terr := bridge.ListTabs(bridge.Scope{Browser: si.Browser, Profile: si.Profile}, false); terr == nil {
+							found := false
+							for _, tb := range tabs {
+								if strOpt(tb, "tab") == si.Tab {
+									found = true
+									break
+								}
+							}
+							if !found {
+								isStale = true
+							}
+						}
+					}
+					if isStale {
+						info, err = store.ForgetSession(sess, true)
+						staleForgotten = err == nil
+					}
+				}
+			}
+			if err != nil {
+				return nil, err
+			}
 		}
-		return map[string]any{"session": sess, "data": map[string]any{"forgotten": true}}, nil
+		detached := false
+		if !staleForgotten && info != nil && info.Browser != "" && info.Profile != "" && info.Tab != "" {
+			tgt := store.Target{Browser: info.Browser, Profile: info.Profile, Tab: info.Tab}
+			detached = releaseControl(bridge.NewChrome(tgt, 5, nil))
+		}
+		d := map[string]any{"forgotten": true, "detached": detached}
+		if staleForgotten {
+			d["stale"] = true
+		}
+		if info != nil && info.Origin != "" {
+			d["origin"] = info.Origin
+			if info.Origin == "opened" && !staleForgotten {
+				d["kept_open"] = true
+			}
+		}
+		out := map[string]any{"session": sess, "data": d}
+		if info != nil {
+			if info.Browser != "" {
+				out["browser"] = info.Browser
+			}
+			if info.Profile != "" {
+				out["profile"] = info.Profile
+			}
+			if info.Tab != "" {
+				out["tab"] = info.Tab
+			}
+		}
+		return out, nil
 	case "log":
 		rows, err := store.ReadAudit(intOpt(opts, "limit", 100), strOpt(opts, "session"))
 		if err != nil {
@@ -1542,14 +1885,30 @@ func runOne(req *contract.Request, task *store.Task, stepIdx *int, readStdin fun
 		return map[string]any{"data": d}, nil
 	}
 
-	// Read stdin for `fill --stdin`.
-	if name == "fill" && boolOpt(opts, "stdin") {
+	if name == "close" && boolOpt(opts, "all-opened") {
+		d, err := closeAllOpened(opts, readStdin)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"data": d}, nil
+	}
+
+	// Read stdin for `fill --stdin`, `eval --stdin`, or `exec --stdin`.
+	if boolOpt(opts, "stdin") && (name == "fill" || name == "eval" || name == "exec") && !boolOpt(opts, "dry-run") {
 		txt, err := readStdin()
 		if err != nil {
 			return nil, err
 		}
-		if len(req.Args) >= 2 {
-			req.Args[1] = txt
+		if name == "fill" {
+			if len(req.Args) >= 2 {
+				req.Args[1] = txt
+			}
+		} else {
+			if strings.TrimSpace(txt) == "" {
+				return nil, contract.UsageField(name, "--stdin", "non-empty JavaScript input", "标准输入脚本不能为空", nil)
+			}
+			req.Args = []string{txt}
+			args = req.Args
 		}
 	}
 
@@ -1571,8 +1930,8 @@ func runOne(req *contract.Request, task *store.Task, stepIdx *int, readStdin fun
 		return nil, contract.UsageField(name, "--session/--tab", "must specify --session or --tab", "请用 --session 或 --tab 指定标签，先运行 browserctl tabs", nil)
 	}
 
-	// Real read-only --dry-run preflight for close / screenshot / pdf / extract --out!
-	if boolOpt(opts, "dry-run") && (name == "close" || name == "screenshot" || name == "pdf" || name == "extract") {
+	// Real read-only --dry-run preflight for close / screenshot / pdf / extract / read / eval / exec!
+	if boolOpt(opts, "dry-run") && (name == "close" || name == "screenshot" || name == "pdf" || name == "extract" || name == "read" || name == "eval" || name == "exec") {
 		return dryRunTabPreflight(req, session, tabArg)
 	}
 
@@ -1590,6 +1949,13 @@ func runOne(req *contract.Request, task *store.Task, stepIdx *int, readStdin fun
 			return bridge.ResolveTab(id, bridge.Scope{Browser: strOpt(opts, "browser"), Profile: strOpt(opts, "profile"), Timeout: intOpt(opts, "timeout", 10)})
 		})
 		if err != nil {
+			if name == "open" && len(args) > 0 {
+				f := contract.AsFailure(err)
+				if f.Code == "SESSION_EXISTS" && f.Next != nil && f.Next.Op == "go" {
+					f.Next.Args["url"] = args[0]
+				}
+				return nil, f
+			}
 			return nil, err
 		}
 	}
@@ -1671,6 +2037,33 @@ func runOne(req *contract.Request, task *store.Task, stepIdx *int, readStdin fun
 	if err := task.Finish(name); err != nil {
 		return nil, handleTabError(err, task, chrome, name, stepIdx, started, session, target)
 	}
+	if name == "open" && data != nil {
+		if all, err := store.ListSessions(); err == nil {
+			liveBrowsers := map[string]bool{target.Browser: true}
+			if peers, perr := bridge.AvailablePeers(bridge.Scope{}, false, false); perr == nil {
+				for _, p := range peers {
+					liveBrowsers[p.Browser] = true
+				}
+			}
+			var others []string
+			totalOpened := 0
+			for _, s := range all {
+				if s.Origin == "opened" && liveBrowsers[s.Browser] {
+					totalOpened++
+					if s.Session != session && len(others) < 10 {
+						others = append(others, s.Session)
+					}
+				}
+			}
+			if totalOpened >= 2 {
+				data["opened_sessions"] = totalOpened
+			}
+			if totalOpened >= 3 {
+				data["other_opened_sessions"] = others
+				data["tip"] = fmt.Sprintf("当前已有 %d 个未关闭的活跃自建会话，连续看多页请优先用 go 复用原标签，用完请及时 close（或用 close --all-opened 清理空闲自建标签）", totalOpened)
+			}
+		}
+	}
 	out := map[string]any{"browser": target.Browser, "profile": target.Profile, "tab": target.Tab, "data": data}
 	if session != "" {
 		out["session"] = session
@@ -1698,7 +2091,7 @@ func dryRunTabPreflight(req *contract.Request, session, tabArg string) (map[stri
 			return nil, f
 		}
 		if req.Name == "close" && si.State != "ready" && !boolOpt(req.Opts, "discard") {
-			return nil, contract.NewFailure("TASK_PAUSED", "该任务处于暂停/待核对状态，关闭需传 --discard", "先核对原页面再决定", map[string]any{"dispatched": false, "state": si.State})
+			return nil, contract.NewFailure("TASK_PAUSED", "该任务处于暂停/待核对状态，关闭需传 --discard", "先用 read 或 snapshot 核对原页面；确认无需保留请传 close --discard，或先 resume 再继续", map[string]any{"dispatched": false, "state": si.State})
 		}
 	} else if tabArg != "" {
 		tgt, err := bridge.ResolveTab(tabArg, bridge.Scope{Browser: strOpt(req.Opts, "browser"), Profile: strOpt(req.Opts, "profile")})
@@ -1726,6 +2119,33 @@ func dryRunTabPreflight(req *contract.Request, session, tabArg string) (map[stri
 		}
 		preview["kind"] = req.Args[0]
 		preview["unchecked"] = []string{"live DOM element count on target page"}
+	} else if req.Name == "read" {
+		if out := strOpt(req.Opts, "out"); out != "" {
+			abs, err := network.CheckExclusivePath(out)
+			if err != nil {
+				return nil, err
+			}
+			preview["out"] = abs
+		}
+		if fmtOpt := strOpt(req.Opts, "format"); fmtOpt != "" {
+			preview["format"] = fmtOpt
+		}
+		preview["unchecked"] = []string{"live page text length"}
+	} else if req.Name == "eval" || req.Name == "exec" {
+		if fPath := strOpt(req.Opts, "file"); fPath != "" {
+			if _, err := os.Stat(fPath); err != nil {
+				return nil, contract.NewFailure("NOT_FOUND", "无法读取脚本文件", "检查 --file 路径")
+			}
+			preview["file"] = fPath
+		}
+		if out := strOpt(req.Opts, "out"); out != "" {
+			abs, err := network.CheckExclusivePath(out)
+			if err != nil {
+				return nil, err
+			}
+			preview["out"] = abs
+		}
+		preview["unchecked"] = []string{"live JS evaluation result on target page"}
 	}
 	return map[string]any{"data": preview}, nil
 }
@@ -1763,6 +2183,16 @@ func handleTabError(err error, task *store.Task, chrome *bridge.Chrome, name str
 		f.Details["detached"] = releaseControl(chrome)
 		if session != "" {
 			f.Next = &contract.NextAction{Op: "resume", Args: map[string]any{"session": session}}
+		}
+	} else if f.Code == "DIALOG_OPEN" {
+		args := map[string]any{"action": "status"}
+		if session != "" {
+			args["session"] = session
+		}
+		f.Next = &contract.NextAction{Op: "dialog", Args: args}
+	} else if f.Code == "LOAD_FAILED" {
+		if session != "" {
+			f.Next = &contract.NextAction{Op: "reload", Args: map[string]any{"session": session}}
 		}
 	} else if started && (f.Details["outcome"] == "unknown" || f.Details["dispatched"] == true || (chrome.MayHaveWritten &&
 		(f.Code == "TIMEOUT" || f.Code == "DISCONNECTED" || f.Code == "BAD_FRAME" || f.Code == "NAVIGATING" || f.Code == "BRIDGE_ERROR" || f.Code == "BRIDGE_UNAVAILABLE" || f.Code == "PAGE_ERROR"))) {
@@ -1812,7 +2242,26 @@ func Execute(argv []string, readStdin func() (string, error)) (*contract.Request
 
 	var res map[string]any
 	if req.Name != "batch" {
-		res, err = runOne(req, task, nil, readStdin)
+		if hasPageCondition(req.Opts) {
+			var ok bool
+			ok, err = shouldRunBatchStep(req, task, nil)
+			if err == nil && !ok {
+				out := map[string]any{"data": map[string]any{"skipped": true, "outcome": "unchanged", "dispatched": false}}
+				if s := strOpt(req.Opts, "session"); s != "" {
+					out["session"] = s
+				}
+				if task.Target != nil {
+					out["browser"] = task.Target.Browser
+					out["profile"] = task.Target.Profile
+					out["tab"] = task.Target.Tab
+				}
+				res = out
+			} else if err == nil {
+				res, err = runOne(req, task, nil, readStdin)
+			}
+		} else {
+			res, err = runOne(req, task, nil, readStdin)
+		}
 	} else {
 		var rawBatch string
 		if len(req.Args) > 0 {
@@ -1916,7 +2365,7 @@ func Execute(argv []string, readStdin func() (string, error)) (*contract.Request
 	if t, ok := res["tab"].(string); ok && t != "" {
 		env.Tab = t
 	}
-	// Populate structured pagination `next` action when has_more is true.
+	// Populate structured `next` action for pagination or opened native dialog.
 	if m, ok := res["data"].(map[string]any); ok {
 		if nxtOff, exists := m["next"]; exists && nxtOff != nil {
 			args := map[string]any{"offset": nxtOff}
@@ -1925,6 +2374,12 @@ func Execute(argv []string, readStdin func() (string, error)) (*contract.Request
 			}
 			env.HasMore = true
 			env.Next = &contract.NextAction{Op: req.Name, Args: args}
+		} else if m["outcome"] == "dialog_opened" {
+			args := map[string]any{"action": "status"}
+			if env.Session != "" {
+				args["session"] = env.Session
+			}
+			env.Next = &contract.NextAction{Op: "dialog", Args: args}
 		}
 	}
 

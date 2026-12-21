@@ -64,13 +64,24 @@ const InspectPageFn = `function(dom, condition, value, offset, limit, monitor, e
     text = all.slice(offset, offset + limit);
     total = all.length;
   }
+  const isHTML = !document.contentType || /html/i.test(document.contentType);
+  const mainEl = isHTML ? document.querySelector('main, [role="main"]') : null;
+  const mainLen = mainEl ? (mainEl.innerText || '').trim().length : (all ? all.trim().length : (document.body?.innerText?.trim().length || 0));
+  const hasArticle = Boolean(mainEl && mainEl.querySelector('article'));
+  const hasSpinner = isHTML && Boolean((mainEl || document.body)?.querySelector('[role="progressbar"], [aria-busy="true"], [data-testid="empty_state_spinner"]'));
+  const settled = !isHTML || (
+    document.readyState === 'complete' && (
+      (title.trim().length > 0 && hasArticle && mainLen > 200) ||
+      (!hasSpinner && (title.trim().length > 0 || mainLen > 120) && (!mainEl || mainLen > 120 || Boolean(mainEl.querySelector('article, table, form, h1, h2, pre'))))
+    )
+  );
   const viewport = { width: innerWidth, height: innerHeight, scale: devicePixelRatio, scrollX, scrollY };
   const controls = monitor ? JSON.stringify(Array.from(dom.query(
     'input[type=checkbox],input[type=radio],select,details,[aria-checked],[aria-expanded],[aria-selected]'),
     el => [el.id, el.checked, el.open, el.getAttribute('aria-checked'), el.getAttribute('aria-expanded'),
       el.getAttribute('aria-selected'), el.options ? Array.from(el.options, o => o.selected) : undefined])) : undefined;
   return { url, title, controls, viewport, origin: performance.timeOrigin, focused: !document.hidden && document.hasFocus(),
-    ready: document.readyState, blocked, matched, text, total, excerpt };
+    ready: document.readyState, blocked, matched, text, total, excerpt, settled, hasSpinner, mainLen };
 }`
 
 // SnapshotExtrasFn collects visible <select> option values AND compact table/list structure hints
@@ -238,34 +249,179 @@ const PrepareFn = `function(dom, kind, data, origin, url, frame) {
     }
     return {};
   }
-  const r = el.getBoundingClientRect();
-  const x = (Math.max(0, r.left) + Math.min(innerWidth, r.right)) / 2;
-  const y = (Math.max(0, r.top) + Math.min(innerHeight, r.bottom)) / 2;
-  if (!r.width || !r.height || x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) return { error: 'NOT_VISIBLE' };
-  const hit = document.elementFromPoint(x, y);
-  const hosts = [];
-  for (let root = el.getRootNode(); root?.host; root = root.host.getRootNode()) hosts.push(root.host);
-  if (!hit || !(hit === el || el.contains(hit) || hosts.includes(hit))) {
-    const blocker = hit && { tag: hit.tagName?.toLowerCase(), id: hit.id || undefined,
-      role: hit.getAttribute?.('role') || undefined, text: (hit.innerText || hit.textContent || '').trim().slice(0, 160) };
-    return { error: 'OBSCURED', blocker };
+  const checkHit = () => {
+    const r = el.getBoundingClientRect();
+    const x = (Math.max(0, r.left) + Math.min(innerWidth, r.right)) / 2;
+    const y = (Math.max(0, r.top) + Math.min(innerHeight, r.bottom)) / 2;
+    if (!r.width || !r.height || x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) return { error: 'NOT_VISIBLE' };
+    const hit = document.elementFromPoint(x, y);
+    const hosts = [];
+    for (let root = el.getRootNode(); root?.host; root = root.host.getRootNode()) hosts.push(root.host);
+    if (!hit || !(hit === el || el.contains(hit) || hosts.includes(hit))) {
+      const blocker = hit && { tag: hit.tagName?.toLowerCase(), id: hit.id || undefined,
+        role: hit.getAttribute?.('role') || undefined, text: (hit.innerText || hit.textContent || '').trim().slice(0, 160) };
+      return { error: 'OBSCURED', blocker };
+    }
+    return { x, y };
+  };
+  let pt = checkHit();
+  if (pt.error === 'OBSCURED' && kind !== 'drag') {
+    el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+    pt = checkHit();
   }
-  return { x, y };
+  return pt;
 }`
 
 const ExtractDOMFn = `function(dom, kind, target, fields) {
   const visible = el => el?.checkVisibility?.({ visibilityProperty: true, opacityProperty: true }) && el.getClientRects().length;
   const clean = value => String(value ?? '').replace(/\s+/gu, ' ').trim();
-  const all = selector => [...dom.query(selector)].filter(visible);
+  const safeQueryAll = (selector, label) => {
+    try { return [...dom.query(selector)]; }
+    catch { throw new Error('INVALID_SELECTOR: ' + label + ' 选择器 "' + selector + '" 无效'); }
+  };
+  const all = selector => safeQueryAll(selector, '--target').filter(visible);
   const attr = (el, value) => value === 'text' ? clean(el.innerText || el.textContent) : el.getAttribute(value) ?? '';
   if (kind === 'links') return all(target || 'a[href]').map(el => ({ text: clean(el.innerText), href: new URL(el.href, location.href).href, title: el.title || null }));
   if (kind === 'images') return all(target || 'img[src]').map(el => ({ src: new URL(el.currentSrc || el.src, location.href).href, alt: el.alt || '', title: el.title || null, width: el.naturalWidth || null, height: el.naturalHeight || null }));
   if (kind === 'list') return all(target || 'ul,ol').map(el => ({ ordered: el.matches('ol'), items: [...el.querySelectorAll(':scope > li')].map(item => clean(item.innerText)) }));
   if (kind === 'article') {
-    const candidates = all(target || 'article,main,[role="main"],body').map(el => ({ el, text: clean(el.innerText) })).sort((a, b) => b.text.length - a.text.length);
-    const selected = candidates[0];
-    if (!selected) return { text: '' };
-    return { title: clean(document.title), text: selected.text, markdown: selected.text.split(/\n+/).filter(Boolean).map(line => line.trim()).join('\n\n') };
+    const cleanLines = value => String(value ?? '')
+      .replace(/\r\n?/g, '\n')
+      .split('\n')
+      .map(line => line.replace(/[^\S\n]+/gu, ' ').trim())
+      .join('\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+    const pickBest = sel => all(sel).map(el => ({ el, text: cleanLines(el.innerText) })).sort((a, b) => b.text.length - a.text.length);
+    let selected = null;
+    if (target) {
+      selected = pickBest(target)[0] || null;
+    } else {
+      const articles = pickBest('article');
+      const mains = pickBest('main,[role="main"]');
+      const mainBest = mains[0] || null;
+      if (articles.length === 1 && articles[0].text.length >= 120 && (!mainBest || articles[0].text.length >= mainBest.text.length * 0.4)) {
+        selected = articles[0];
+      } else if (mainBest && mainBest.text.length >= 80) {
+        selected = mainBest;
+      } else {
+        selected = pickBest('body')[0] || mainBest || articles[0] || null;
+      }
+    }
+    if (!selected) return { text: '', markdown: '' };
+    const BT = String.fromCharCode(96);
+    const SKIP = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG', 'IFRAME', 'CANVAS', 'AUDIO', 'VIDEO']);
+    const BLOCK = new Set(['ADDRESS', 'ARTICLE', 'ASIDE', 'BLOCKQUOTE', 'DD', 'DETAILS', 'DIALOG', 'DIV', 'DL', 'DT', 'FIELDSET', 'FIGCAPTION', 'FIGURE', 'FOOTER', 'FORM', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'HEADER', 'HGROUP', 'HR', 'LI', 'MAIN', 'NAV', 'OL', 'P', 'PRE', 'SECTION', 'SUMMARY', 'TABLE', 'UL']);
+    const inlineClean = s => String(s ?? '').replace(/\s+/gu, ' ');
+    const renderChildren = (node, ctx) => {
+      let out = '';
+      for (const child of node.childNodes) out += renderNode(child, ctx);
+      return out;
+    };
+    const renderNode = (node, ctx) => {
+      if (node.nodeType === 3) return inlineClean(node.nodeValue);
+      if (node.nodeType !== 1) return '';
+      const tag = node.tagName;
+      if (SKIP.has(tag) || node.getAttribute('aria-hidden') === 'true' || !visible(node)) return '';
+      if (tag === 'BR') return '\n';
+      if (tag === 'HR') return '\n\n---\n\n';
+      if (tag === 'PRE') {
+        const raw = String(node.textContent ?? '').replace(/\r\n?/g, '\n').replace(/^\n+|\n+$/g, '');
+        if (!raw.trim()) return '';
+        const codeEl = node.querySelector('code') || node;
+        const m = String(codeEl.className || '').match(/(?:lang|language)-([a-zA-Z0-9_+-]+)/);
+        const lang = m ? m[1] : '';
+        const fence = raw.includes(BT + BT + BT) ? BT + BT + BT + BT : BT + BT + BT;
+        return '\n\n' + fence + lang + '\n' + raw + '\n' + fence + '\n\n';
+      }
+      if (tag === 'CODE') {
+        const txt = clean(node.textContent);
+        if (!txt) return '';
+        const tick = txt.includes(BT) ? BT + BT + ' ' : BT;
+        const endTick = txt.includes(BT) ? ' ' + BT + BT : BT;
+        return tick + txt + endTick;
+      }
+      if (/^H[1-6]$/.test(tag)) {
+        const lvl = Number(tag[1]);
+        const txt = clean(renderChildren(node, ctx)).replace(/\s*[¶#]+$/, '').trim();
+        return txt ? '\n\n' + '#'.repeat(lvl) + ' ' + txt + '\n\n' : '';
+      }
+      if (tag === 'A') {
+        const rawText = clean(renderChildren(node, ctx));
+        if (!rawText || rawText === '¶' || rawText === '#') return '';
+        const rawHref = (node.getAttribute('href') || '').trim();
+        if (!rawHref || rawHref.startsWith('#') || /^javascript:/i.test(rawHref)) return rawText;
+        let href = rawHref;
+        try { href = new URL(rawHref, location.href).href; } catch {}
+        return href === rawText ? rawText : '[' + rawText + '](' + href + ')';
+      }
+      if (tag === 'STRONG' || tag === 'B') {
+        const txt = clean(renderChildren(node, ctx));
+        return txt ? '**' + txt + '**' : '';
+      }
+      if (tag === 'EM' || tag === 'I') {
+        const txt = clean(renderChildren(node, ctx));
+        return txt ? '*' + txt + '*' : '';
+      }
+      if (tag === 'BLOCKQUOTE') {
+        const inner = renderChildren(node, ctx).trim();
+        if (!inner) return '';
+        return '\n\n' + inner.split('\n').map(l => '> ' + l.trim()).join('\n') + '\n\n';
+      }
+      if (tag === 'UL' || tag === 'OL') {
+        const ordered = tag === 'OL';
+        const indent = '  '.repeat(ctx.listDepth);
+        let idx = 1;
+        const items = [];
+        for (const ch of node.children) {
+          if (ch.tagName !== 'LI' || !visible(ch)) continue;
+          const body = renderChildren(ch, { listDepth: ctx.listDepth + 1 }).replace(/^\n+|\n+$/g, '');
+          if (!body.trim()) continue;
+          const lines = body.split('\n');
+          if (/^\s*(?:- |\d+\.\s)/.test(lines[0])) {
+            items.push(lines.join('\n'));
+          } else {
+            const prefix = ordered ? (idx++ + '. ') : '- ';
+            items.push(indent + prefix + lines[0].trim() + (lines.length > 1 ? '\n' + lines.slice(1).map(l => l.trim() ? (l.startsWith('  ') ? l : indent + '  ' + l.trim()) : '').join('\n') : ''));
+          }
+        }
+        return items.length ? '\n\n' + items.join('\n') + '\n\n' : '';
+      }
+      if (tag === 'TABLE') {
+        const rows = [...node.rows].map(r => [...r.cells].map(c => clean(c.innerText).replace(/\|/g, '\\|'))).filter(r => r.some(Boolean));
+        if (!rows.length) return '';
+        const cols = Math.max(...rows.map(r => r.length));
+        const pad = r => Array.from({ length: cols }, (_, i) => r[i] || '');
+        const hdr = '| ' + pad(rows[0]).join(' | ') + ' |';
+        const sep = '| ' + Array.from({ length: cols }, () => '---').join(' | ') + ' |';
+        const body = rows.slice(1).map(r => '| ' + pad(r).join(' | ') + ' |');
+        return '\n\n' + [hdr, sep, ...body].join('\n') + '\n\n';
+      }
+      const inner = renderChildren(node, ctx);
+      if (BLOCK.has(tag)) {
+        const trimmed = inner.trim();
+        return trimmed ? '\n\n' + trimmed + '\n\n' : '';
+      }
+      return inner;
+    };
+    const normalizeMd = raw => {
+      const lines = raw.replace(/\r\n?/g, '\n').split('\n');
+      const out = [];
+      let inCode = false;
+      for (const line of lines) {
+        if (line.trim().startsWith(BT + BT + BT)) {
+          inCode = !inCode;
+          out.push(line.trim());
+          continue;
+        }
+        out.push(inCode ? line : line.replace(/[ \t]+$/g, ''));
+      }
+      return out.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+    };
+    let md = '';
+    try { md = normalizeMd(renderNode(selected.el, { listDepth: 0 })); } catch {}
+    if (!md) md = selected.text;
+    return { title: clean(document.title), text: selected.text, markdown: md };
   }
   const tables = all(target || 'table');
   if (kind === 'table') return tables.map(table => {
@@ -274,10 +430,27 @@ const ExtractDOMFn = `function(dom, kind, target, fields) {
     return { columns: header, rows: rows.slice(1), values: rows };
   });
   if (kind === 'rows') {
+    const parseField = spec => {
+      if (Array.isArray(spec)) return [String(spec[0] ?? '').trim(), spec[1] || 'text'];
+      const s = String(spec ?? '').trim();
+      const m = s.match(/^(.*?)@([a-zA-Z_][\w:-]*)$/);
+      if (m && (!m[1].includes('[') || m[1].lastIndexOf('[') < m[1].lastIndexOf(']'))) {
+        return [m[1].trim(), m[2]];
+      }
+      return [s, 'text'];
+    };
+    const isSelf = css => !css || css === '.' || css === ':scope';
     const rows = all(target);
-    return rows.map(row => Object.fromEntries(Object.entries(fields).map(([key, selector]) => {
-      const [css, attribute] = Array.isArray(selector) ? selector : [selector, 'text'];
-      const el = row.matches(css) ? row : row.querySelector(css);
+    const specs = Object.entries(fields).map(([key, selector]) => {
+      const [css, attribute] = parseField(selector);
+      if (!isSelf(css)) {
+        try { document.querySelector(css); }
+        catch { throw new Error('INVALID_SELECTOR: 字段 "' + key + '" 的选择器 "' + css + '" 无效'); }
+      }
+      return [key, css, attribute];
+    });
+    return rows.map(row => Object.fromEntries(specs.map(([key, css, attribute]) => {
+      const el = isSelf(css) ? row : (row.matches(css) ? row : row.querySelector(css));
       return [key, el ? attr(el, attribute) : null];
     })));
   }

@@ -2,11 +2,14 @@ package bridge
 
 import (
 	"database/sql"
+	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -47,23 +50,160 @@ func chromeRunning() (bool, error) {
 	}
 }
 
-func launchDesktopChrome() error {
+func chromeUserDataDir() string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
 	switch runtime.GOOS {
 	case "darwin":
+		return filepath.Join(home, "Library", "Application Support", "Google", "Chrome")
+	case "linux":
+		return filepath.Join(home, ".config", "google-chrome")
+	default:
+		return ""
+	}
+}
+
+func isSafeProfileDir(name string) bool {
+	if name == "" || name == "." || name == ".." {
+		return false
+	}
+	return !strings.ContainsAny(name, "/\\\x00")
+}
+
+func hasBrowserctlExt(userDataDir, dir, extDir string) bool {
+	if userDataDir == "" || !isSafeProfileDir(dir) {
+		return false
+	}
+	needles := []string{"browserctl/extension", `"name":"Browserctl"`, `"Browserctl"`}
+	if extDir != "" {
+		needles = append(needles, filepath.Clean(extDir))
+		if real, err := filepath.EvalSymlinks(extDir); err == nil && real != "" {
+			needles = append(needles, filepath.Clean(real))
+		}
+	}
+	for _, fn := range []string{"Secure Preferences", "Preferences"} {
+		f, err := os.Open(filepath.Join(userDataDir, dir, fn))
+		if err != nil {
+			continue
+		}
+		raw, _ := io.ReadAll(io.LimitReader(f, 8*1024*1024))
+		_ = f.Close()
+		txt := string(raw)
+		for _, needle := range needles {
+			if needle != "" && strings.Contains(txt, needle) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// resolveChromeProfile inspects Chrome's Local State to find the profile directory with
+// Browserctl installed (preferring last_used) and whether that profile currently has an active window.
+func resolveChromeProfile(userDataDir, extDir string) (string, bool) {
+	if userDataDir == "" {
+		return "", true
+	}
+	raw, err := os.ReadFile(filepath.Join(userDataDir, "Local State"))
+	if err != nil {
+		return "", true
+	}
+	var ls struct {
+		Profile struct {
+			LastUsed           string         `json:"last_used"`
+			LastActiveProfiles []string       `json:"last_active_profiles"`
+			InfoCache          map[string]any `json:"info_cache"`
+		} `json:"profile"`
+	}
+	if err := json.Unmarshal(raw, &ls); err != nil {
+		return "", true
+	}
+
+	chosen := ""
+	if isSafeProfileDir(ls.Profile.LastUsed) && hasBrowserctlExt(userDataDir, ls.Profile.LastUsed, extDir) {
+		chosen = ls.Profile.LastUsed
+	}
+	if chosen == "" && len(ls.Profile.InfoCache) > 0 {
+		dirs := make([]string, 0, len(ls.Profile.InfoCache))
+		for k := range ls.Profile.InfoCache {
+			if isSafeProfileDir(k) {
+				dirs = append(dirs, k)
+			}
+		}
+		sort.Strings(dirs)
+		for _, d := range dirs {
+			if hasBrowserctlExt(userDataDir, d, extDir) {
+				chosen = d
+				break
+			}
+		}
+	}
+	if chosen == "" && isSafeProfileDir(ls.Profile.LastUsed) {
+		chosen = ls.Profile.LastUsed
+	}
+	if chosen == "" {
+		if _, ok := ls.Profile.InfoCache["Default"]; ok {
+			chosen = "Default"
+		}
+	}
+	active := false
+	for _, a := range ls.Profile.LastActiveProfiles {
+		if a == chosen {
+			active = true
+			break
+		}
+	}
+	return chosen, active
+}
+
+func launchDesktopChrome(profileDir string, alreadyRunning bool) error {
+	var chromeArgs []string
+	if isSafeProfileDir(profileDir) {
+		chromeArgs = append(chromeArgs, "--profile-directory="+profileDir)
+	}
+	chromeArgs = append(chromeArgs, "--no-startup-window")
+
+	switch runtime.GOOS {
+	case "darwin":
+		if alreadyRunning {
+			// macOS `open -b --args` ignores arguments when Chrome is already running (e.g. stuck on Profile Picker).
+			// Invoking the Chrome binary directly with --no-startup-window sends a background ProcessSingleton wake
+			// without stealing focus or opening a foreground window.
+			bin := "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+			if _, err := os.Stat(bin); err != nil {
+				return contract.NewFailure("CHROME_NOT_FOUND", "未找到 Google Chrome", "请先手动打开 Chrome 后重试")
+			}
+			cmd := exec.Command(bin, chromeArgs...)
+			cmd.Stdin = nil
+			cmd.Stdout = nil
+			cmd.Stderr = nil
+			if err := cmd.Start(); err != nil {
+				return err
+			}
+			go func() { _ = cmd.Wait() }()
+			return nil
+		}
 		// -g launches in background without stealing focus, -j hides app.
-		cmd := exec.Command("/usr/bin/open", "-g", "-j", "-b", "com.google.Chrome")
+		openArgs := append([]string{"-g", "-j", "-b", "com.google.Chrome", "--args"}, chromeArgs...)
+		cmd := exec.Command("/usr/bin/open", openArgs...)
 		return cmd.Run()
 	case "linux":
 		bin := "/opt/google/chrome/chrome"
 		if _, err := os.Stat(bin); err != nil {
 			return contract.NewFailure("CHROME_NOT_FOUND", "未找到 /opt/google/chrome/chrome", "请先手动启动 Chrome")
 		}
-		cmd := exec.Command(bin, "--start-minimized")
+		cmd := exec.Command(bin, chromeArgs...)
 		cmd.Stdin = nil
 		cmd.Stdout = nil
 		cmd.Stderr = nil
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-		return cmd.Start()
+		if err := cmd.Start(); err != nil {
+			return err
+		}
+		go func() { _ = cmd.Wait() }()
+		return nil
 	default:
 		return contract.NewFailure("UNSUPPORTED_PLATFORM", "自动启动仅支持 macOS 和 Linux", "")
 	}
@@ -109,12 +249,21 @@ func StartChrome(scope Scope, debug bool) ([]Peer, error) {
 	if err != nil {
 		return nil, contract.NewFailure("LAUNCH_CHECK_FAILED", "无法检查 Chrome 进程状态: "+err.Error(), "检查系统权限或手动启动 Chrome", map[string]any{"dispatched": false})
 	}
+	profileDir, profileActive := resolveChromeProfile(chromeUserDataDir(), setup.ExtensionDir())
+	wokeProfile := false
 	if !running {
-		if err := launchDesktopChrome(); err != nil {
-			return nil, contract.NewFailure("LAUNCH_FAILED", "启动日常 Chrome 失败: "+err.Error(), "请手动打开 Chrome 后重试", map[string]any{"dispatched": false})
+		if err := launchDesktopChrome(profileDir, false); err != nil {
+			return nil, contract.NewFailure("LAUNCH_FAILED", "启动日常 Chrome 失败: "+err.Error(), "请手动打开 Chrome 后重试，或对免登录公开网页改用 browserctl sandbox start", map[string]any{"dispatched": false})
+		}
+		wokeProfile = true
+	} else if !profileActive && profileDir != "" {
+		// Chrome process is alive but the target profile has no active window (e.g. stuck on "Who's using Chrome?"
+		// after closing the last tab). Wake that profile silently in background without stealing focus.
+		if err := launchDesktopChrome(profileDir, true); err == nil {
+			wokeProfile = true
 		}
 	} else {
-		// Chrome is already running without a bridge; wait briefly for reconnect without relaunching.
+		// Chrome profile is already active without a bridge (e.g. extension paused OFF); wait briefly without relaunching.
 		short := time.Now().Add(1500 * time.Millisecond)
 		if short.Before(deadline) {
 			deadline = short
@@ -138,10 +287,10 @@ func StartChrome(scope Scope, debug bool) ([]Peer, error) {
 		}
 		time.Sleep(120 * time.Millisecond)
 	}
-	if running {
+	if running && !wokeProfile {
 		return nil, contract.NewFailure("BRIDGE_UNAVAILABLE", "Chrome 正在运行但未连接 Browserctl 扩展",
-			"用 browserctl doctor 检查连接。若扩展显示 OFF 请点击扩展图标恢复", map[string]any{"dispatched": false})
+			"用 browserctl doctor 检查连接；若扩展显示 OFF 请点击扩展图标恢复；若仅访问免登录公开网页可改用 browserctl sandbox start", map[string]any{"dispatched": false})
 	}
 	return nil, contract.NewFailure("TIMEOUT", "等待 Chrome 启动或连接超时，未发送操作",
-		"用 browserctl doctor 检查连接。如果扩展显示 OFF，请本人恢复", map[string]any{"dispatched": false})
+		"用 browserctl doctor 检查连接；若扩展显示 OFF 请本人点击恢复；免登录公开网页也可改用 browserctl sandbox start", map[string]any{"dispatched": false})
 }

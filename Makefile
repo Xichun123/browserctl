@@ -1,7 +1,7 @@
 .PHONY: build test vet fmt package install clean
 
 BIN := bin/browserctl
-VERSION ?= v0.1.0
+VERSION ?= v0.2.0
 CLI_VERSION := $(patsubst v%,%,$(VERSION))
 LDFLAGS := -s -w -X github.com/Xichun123/browserctl/internal/contract.CLIVersion=$(CLI_VERSION)
 

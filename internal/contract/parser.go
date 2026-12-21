@@ -188,8 +188,16 @@ func Parse(argv []string, defaults map[string]any, envSession string) (*Request,
 					if i+1 >= len(argv) {
 						return nil, UsageField("", "--"+name, "requires a value", "选项缺少参数值", nil)
 					}
+					nextTok := argv[i+1]
+					if strings.HasPrefix(nextTok, "--") && len(nextTok) > 2 {
+						cand := strings.SplitN(nextTok[2:], "=", 2)[0]
+						if _, isKnownOpt := AllOptions[cand]; isKnownOpt {
+							return nil, UsageField("", "--"+name, "requires a value before "+nextTok,
+								"选项 --"+name+" 缺少参数值（紧随其后的 "+nextTok+" 是另一个选项；若值本身以 -- 开头请改写为 --"+name+"="+nextTok+"）", nil)
+						}
+					}
 					i++
-					val = argv[i]
+					val = nextTok
 				}
 				values[name] = val
 			}
@@ -360,7 +368,7 @@ func Parse(argv []string, defaults map[string]any, envSession string) (*Request,
 			opts[k] = v
 		}
 	}
-	if envSession != "" && opts["tab"] == nil && opts["session"] == nil && HasOption(def, "session") {
+	if envSession != "" && opts["tab"] == nil && opts["session"] == nil && opts["all-opened"] != true && HasOption(def, "session") {
 		opts["session"] = envSession
 	}
 
@@ -433,6 +441,20 @@ func Parse(argv []string, defaults map[string]any, envSession string) (*Request,
 	}
 	if s, ok := opts["workspace"].(string); ok && !reSessionName.MatchString(s) {
 		return nil, UsageField(name, "--workspace", "1-64 chars [a-zA-Z0-9][a-zA-Z0-9_.-]*", "工作组名格式无效", nil)
+	}
+	if name == "read" && opts["out"] != nil && (opts["offset"] != nil || opts["limit"] != nil) {
+		return nil, UsageField(name, "--out", "cannot combine with --offset or --limit", "read --out 保存完整正文，不可与 --offset/--limit 同时使用", nil)
+	}
+	if name == "open" && opts["group"] != nil && opts["no-group"] == true {
+		return nil, UsageField(name, "--group/--no-group", "mutually exclusive", "--group 与 --no-group 不能同时使用", nil)
+	}
+	if name == "close" && opts["all-opened"] == true {
+		if opts["session"] != nil || opts["tab"] != nil {
+			return nil, UsageField(name, "--all-opened", "cannot combine with --session or --tab", "--all-opened 不能与 --session 或 --tab 同时使用", nil)
+		}
+		if opts["allow-borrowed"] == true || opts["discard"] == true {
+			return nil, UsageField(name, "--all-opened", "cannot combine with --allow-borrowed or --discard", "--all-opened 仅清理空闲自建标签，不能与 --allow-borrowed 或 --discard 同用", nil)
+		}
 	}
 	if opts["tab"] != nil && opts["session"] != nil {
 		return nil, UsageField(name, "--tab/--session", "mutually exclusive", "--tab 和 --session 不能同时使用", nil)
@@ -621,11 +643,37 @@ func validateCommandSpecific(name string, argsPtr *[]string, opts map[string]any
 		} else if opts["wait"] == true || opts["read"] == true {
 			return UsageField(name, "id", "required with --wait or --read", "等待或读取下载需要指定下载编号", nil)
 		}
-	case "exec":
-		hasFile := opts["file"] != nil
+	case "eval":
+		hasStdin := opts["stdin"] == true
 		hasArg := len(args) > 0
-		if hasFile == hasArg {
-			return UsageField(name, "script/--file", "provide either script arg or --file", "请提供脚本正文或 --file 路径（二选一）", nil)
+		if hasStdin == hasArg {
+			return UsageField(name, "expression/--stdin", "provide either expression arg or --stdin", "请提供 JS 表达式或 --stdin（二选一）", nil)
+		}
+		if out, ok := opts["out"].(string); ok {
+			low := strings.ToLower(out)
+			if !strings.HasSuffix(low, ".json") && !strings.HasSuffix(low, ".csv") && !strings.HasSuffix(low, ".xlsx") && !strings.HasSuffix(low, ".txt") {
+				return UsageField(name, "--out", ".json | .csv | .xlsx | .txt", "eval --out 支持 .json、.csv、.xlsx 或 .txt", nil)
+			}
+		}
+	case "exec":
+		srcCount := 0
+		if opts["file"] != nil {
+			srcCount++
+		}
+		if opts["stdin"] == true {
+			srcCount++
+		}
+		if len(args) > 0 {
+			srcCount++
+		}
+		if srcCount != 1 {
+			return UsageField(name, "script/--file/--stdin", "provide exactly one of script arg, --file, or --stdin", "请提供脚本正文、--file 或 --stdin（三选一）", nil)
+		}
+		if out, ok := opts["out"].(string); ok {
+			low := strings.ToLower(out)
+			if !strings.HasSuffix(low, ".json") && !strings.HasSuffix(low, ".csv") && !strings.HasSuffix(low, ".xlsx") && !strings.HasSuffix(low, ".txt") {
+				return UsageField(name, "--out", ".json | .csv | .xlsx | .txt", "exec --out 支持 .json、.csv、.xlsx 或 .txt", nil)
+			}
 		}
 	case "label":
 		if len(args) > 0 && !reLabel.MatchString(args[0]) {
@@ -851,8 +899,8 @@ func validateNetwork(args []string, opts map[string]any) error {
 	}
 	if out, ok := opts["out"].(string); ok {
 		low := strings.ToLower(out)
-		if (!strings.HasSuffix(low, ".txt") && !strings.HasSuffix(low, ".json") && !strings.HasSuffix(low, ".csv")) || opts["offset"] != nil || opts["limit"] != nil {
-			return UsageField("network", "--out", ".json/.csv/.txt and mutually exclusive with --offset/--limit", "保存完整结果请用 --out .json/.csv/.txt 且不可同时分页", nil)
+		if (!strings.HasSuffix(low, ".txt") && !strings.HasSuffix(low, ".json") && !strings.HasSuffix(low, ".csv") && !strings.HasSuffix(low, ".xlsx")) || opts["offset"] != nil || opts["limit"] != nil {
+			return UsageField("network", "--out", ".json/.csv/.xlsx/.txt and mutually exclusive with --offset/--limit", "保存完整结果请用 --out .json/.csv/.xlsx/.txt 且不可同时分页", nil)
 		}
 	}
 	return nil
@@ -1084,6 +1132,9 @@ func CompileBatch(raw string, defaults map[string]any) ([]*Request, error) {
 			opened = true
 		}
 		if step.Name == "close" {
+			if step.Opts["all-opened"] == true {
+				return nil, UsageField("close", "--all-opened", "must be run standalone outside batch", "批处理内不支持 close --all-opened", map[string]any{"index": i})
+			}
 			closed = true
 		}
 		switch step.Name {

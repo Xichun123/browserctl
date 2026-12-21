@@ -34,6 +34,10 @@ function contextFor(token, tabId, timeout = 30) {
 function recordEvent(context, type, value) {
   if (!context) return
   const events = operationEvents.get(context.token) ?? { tabs: [], downloads: [] }
+  const dup = type === 'downloads'
+    ? events[type].some(e => e.id === value.id)
+    : events[type].some(e => e.tab === value.tab)
+  if (dup) return
   events[type].push(value)
   if (events[type].length > EVENT_LIMIT) events[type].shift()
   operationEvents.set(context.token, events)
@@ -94,7 +98,10 @@ async function operationRows(tabId, token, type) {
   const events = operationEvents.get(token)?.[key] ?? []
   if (type === 'tab') {
     const rows = []
+    const seen = new Set()
     for (const event of events) {
+      if (seen.has(event.tab)) continue
+      seen.add(event.tab)
       try {
         const tab = await chrome.tabs.get(Number(event.tab))
         if (!tab.incognito && supported(tab.pendingUrl || tab.url))
@@ -104,7 +111,10 @@ async function operationRows(tabId, token, type) {
     return rows
   }
   const rows = []
+  const seen = new Set()
   for (const event of events) {
+    if (seen.has(event.id)) continue
+    seen.add(event.id)
     try {
       const [item] = await chrome.downloads.search({ id: event.id })
       if (item && !item.incognito) {
@@ -116,12 +126,24 @@ async function operationRows(tabId, token, type) {
   return rows
 }
 
-async function groupTab(tab, title) {
-  if (!title) return
+async function groupTab(tab, title, { color, collapseOnCreate = false } = {}) {
+  if (!title || !chrome.tabGroups) return
   const match = (await chrome.tabGroups.query({ windowId: tab.windowId })).find(g => g.title === title)
-  if (match) return chrome.tabs.group({ tabIds: [tab.id], groupId: match.id })
+  if (match) {
+    const wasCollapsed = match.collapsed
+    const id = await chrome.tabs.group({ tabIds: [tab.id], groupId: match.id })
+    if (wasCollapsed && !tab.active) {
+      await chrome.tabGroups.update(id, { collapsed: true }).catch(() => {})
+    }
+    return id
+  }
   const id = await chrome.tabs.group({ tabIds: [tab.id] })
-  await chrome.tabGroups.update(id, { title })
+  const props = { title }
+  if (color) props.color = color
+  await chrome.tabGroups.update(id, props)
+  if (collapseOnCreate && !tab.active) {
+    await chrome.tabGroups.update(id, { collapsed: true }).catch(() => {})
+  }
   return id
 }
 
@@ -158,12 +180,19 @@ async function dispatch(r, connection) {
     if (!supported(r.url)) reject('INVALID_URL', '不支持该网址')
     if (r.url.startsWith('file:') && !await chrome.extension.isAllowedFileSchemeAccess())
       reject('PERMISSION_DENIED', '扩展未获本地文件访问权限')
-    const tab = r.window ? (await chrome.windows.create({ url: r.url, focused: false, incognito: false })).tabs[0]
+    const hasNormalWindow = !r.window && (await chrome.windows.getAll({ windowTypes: ['normal'] })).length > 0
+    const tab = (r.window || !hasNormalWindow)
+      ? (await chrome.windows.create({ url: r.url, focused: false, incognito: false })).tabs[0]
       : await chrome.tabs.create({ url: r.url, active: false })
     const output = summarize(tab)
     if (r.group) {
       try { output.group = await groupTab(tab, r.group) }
       catch (e) { output.warning = e.message }
+    } else if (!r.window && r.autoGroup) {
+      try {
+        const gid = await groupTab(tab, r.autoGroup, { color: 'grey', collapseOnCreate: true })
+        if (typeof gid === 'number') output.group = gid
+      } catch { /* Best-effort auto-grouping; never fail open if tabGroups is unavailable. */ }
     }
     return output
   }
@@ -247,7 +276,9 @@ async function respond(connection, { id, request }) {
       chrome.runtime.reload()
   } catch (e) {
     const code = typeof e.code === 'string' ? e.code : undefined
-    try { connection.postMessage({ id, ok: false, error: { code, message: e.message } }) }
+    const errPayload = { code, message: e.message }
+    if (e.details && typeof e.details === 'object') errPayload.details = e.details
+    try { connection.postMessage({ id, ok: false, error: errPayload }) }
     catch { /* The native host has already exited. */ }
   }
 }

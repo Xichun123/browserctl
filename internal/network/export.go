@@ -8,6 +8,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -122,35 +123,57 @@ func xmlEscape(s string) string {
 	return buf.String()
 }
 
-func formatXLSX(rows []map[string]any) ([]byte, error) {
-	var cols []string
-	seen := map[string]bool{}
-	for _, r := range rows {
-		for k := range r {
-			if !seen[k] {
-				seen[k] = true
-				cols = append(cols, k)
+func formatXLSX(rows []map[string]any, columns []string) ([]byte, error) {
+	cols := columns
+	if len(cols) == 0 {
+		seen := map[string]bool{}
+		for _, r := range rows {
+			for k := range r {
+				if !seen[k] {
+					seen[k] = true
+					cols = append(cols, k)
+				}
 			}
 		}
+		sort.Strings(cols)
 	}
-	sort.Strings(cols)
 	var sheet strings.Builder
 	sheet.WriteString(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`)
 	sheet.WriteString(`<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>`)
-	writeRow := func(rIdx int, vals []string) {
+	fmt.Fprintf(&sheet, `<row r="1">`)
+	for cIdx, h := range cols {
+		fmt.Fprintf(&sheet, `<c r="%s1" t="inlineStr"><is><t>%s</t></is></c>`, colLetters(cIdx), xmlEscape(h))
+	}
+	sheet.WriteString(`</row>`)
+	for i, r := range rows {
+		rIdx := i + 2
 		fmt.Fprintf(&sheet, `<row r="%d">`, rIdx)
-		for cIdx, v := range vals {
-			fmt.Fprintf(&sheet, `<c r="%s%d" t="inlineStr"><is><t>%s</t></is></c>`, colLetters(cIdx), rIdx, xmlEscape(v))
+		for cIdx, c := range cols {
+			ref := fmt.Sprintf("%s%d", colLetters(cIdx), rIdx)
+			v := r[c]
+			switch tv := v.(type) {
+			case float64:
+				if !math.IsNaN(tv) && !math.IsInf(tv, 0) {
+					fmt.Fprintf(&sheet, `<c r="%s" t="n"><v>%s</v></c>`, ref, strconv.FormatFloat(tv, 'f', -1, 64))
+					continue
+				}
+			case int:
+				fmt.Fprintf(&sheet, `<c r="%s" t="n"><v>%d</v></c>`, ref, tv)
+				continue
+			case int64:
+				fmt.Fprintf(&sheet, `<c r="%s" t="n"><v>%d</v></c>`, ref, tv)
+				continue
+			case bool:
+				bVal := "0"
+				if tv {
+					bVal = "1"
+				}
+				fmt.Fprintf(&sheet, `<c r="%s" t="b"><v>%s</v></c>`, ref, bVal)
+				continue
+			}
+			fmt.Fprintf(&sheet, `<c r="%s" t="inlineStr"><is><t>%s</t></is></c>`, ref, xmlEscape(csvSafeCell(v)))
 		}
 		sheet.WriteString(`</row>`)
-	}
-	writeRow(1, cols)
-	for i, r := range rows {
-		vals := make([]string, len(cols))
-		for j, c := range cols {
-			vals[j] = csvSafeCell(r[c])
-		}
-		writeRow(i+2, vals)
 	}
 	sheet.WriteString(`</sheetData></worksheet>`)
 
@@ -179,12 +202,143 @@ func formatXLSX(rows []map[string]any) ([]byte, error) {
 }
 
 func toMapRows(data any) []map[string]any {
+	rows, _ := tabularRowsAndCols(data)
+	return rows
+}
+
+func isExtractedTableObj(m map[string]any) bool {
+	if len(m) != 3 {
+		return false
+	}
+	_, okC := m["columns"].([]any)
+	_, okR := m["rows"].([]any)
+	_, okV := m["values"].([]any)
+	return okC && okR && okV
+}
+
+func isExtractedListObj(m map[string]any) bool {
+	if len(m) != 2 {
+		return false
+	}
+	_, okO := m["ordered"].(bool)
+	_, okI := m["items"].([]any)
+	return okO && okI
+}
+
+// tabularRowsAndCols normalizes extracted data into flat tabular rows + explicit column order for CSV/XLSX.
+// HTML tables (`extract table`) and lists (`extract list`) are unwrapped into real data rows instead of JSON blobs.
+func tabularRowsAndCols(data any) ([]map[string]any, []string) {
 	var arr []any
 	if s, ok := data.([]any); ok {
 		arr = s
 	} else {
 		arr = []any{data}
 	}
+	if len(arr) > 0 {
+		allTables := true
+		allLists := true
+		for _, item := range arr {
+			m, ok := item.(map[string]any)
+			if !ok {
+				allTables = false
+				allLists = false
+				break
+			}
+			if !isExtractedTableObj(m) {
+				allTables = false
+			}
+			if !isExtractedListObj(m) {
+				allLists = false
+			}
+		}
+		if allTables {
+			multi := len(arr) > 1
+			var cols []string
+			colSeen := map[string]bool{}
+			addCol := func(name string) {
+				if !colSeen[name] {
+					colSeen[name] = true
+					cols = append(cols, name)
+				}
+			}
+			if multi {
+				addCol("table")
+			}
+			var out []map[string]any
+			for tIdx, item := range arr {
+				m := item.(map[string]any)
+				rawCols, _ := m["columns"].([]any)
+				rawRows, _ := m["rows"].([]any)
+				maxW := len(rawCols)
+				for _, rr := range rawRows {
+					if cells, ok := rr.([]any); ok && len(cells) > maxW {
+						maxW = len(cells)
+					}
+				}
+				headers := make([]string, maxW)
+				localCount := map[string]int{}
+				for i := 0; i < maxW; i++ {
+					h := ""
+					if i < len(rawCols) {
+						h = strings.TrimSpace(fmt.Sprint(rawCols[i]))
+					}
+					if h == "" || h == "<nil>" {
+						h = fmt.Sprintf("column%d", i+1)
+					}
+					localCount[h]++
+					if localCount[h] > 1 {
+						h = fmt.Sprintf("%s_%d", h, localCount[h])
+					}
+					headers[i] = h
+					addCol(h)
+				}
+				for _, rr := range rawRows {
+					cells, ok := rr.([]any)
+					if !ok {
+						continue
+					}
+					rec := make(map[string]any, len(headers)+1)
+					if multi {
+						rec["table"] = tIdx + 1
+					}
+					for i, h := range headers {
+						if i < len(cells) {
+							rec[h] = cells[i]
+						} else {
+							rec[h] = ""
+						}
+					}
+					out = append(out, rec)
+				}
+			}
+			return out, cols
+		}
+		if allLists {
+			multi := len(arr) > 1
+			var cols []string
+			if multi {
+				cols = []string{"list", "ordered", "index", "item"}
+			} else {
+				cols = []string{"index", "item"}
+			}
+			var out []map[string]any
+			for lIdx, item := range arr {
+				m := item.(map[string]any)
+				ordered, _ := m["ordered"].(bool)
+				items, _ := m["items"].([]any)
+				for i, v := range items {
+					rec := map[string]any{"index": i + 1, "item": v}
+					if multi {
+						rec["list"] = lIdx + 1
+						rec["ordered"] = ordered
+					}
+					out = append(out, rec)
+				}
+			}
+			return out, cols
+		}
+	}
+
 	rows := make([]map[string]any, 0, len(arr))
 	for _, item := range arr {
 		if m, ok := item.(map[string]any); ok {
@@ -193,14 +347,16 @@ func toMapRows(data any) []map[string]any {
 			rows = append(rows, map[string]any{"value": item})
 		}
 	}
-	return rows
+	return rows, nil
 }
 
 func describeExportShape(format string, data any, rowCount int) string {
 	switch format {
 	case "csv", "xlsx":
-		rows := toMapRows(data)
-		cols := mapKeysSorted(rows)
+		rows, cols := tabularRowsAndCols(data)
+		if len(cols) == 0 {
+			cols = mapKeysSorted(rows)
+		}
 		if len(cols) > 0 {
 			return fmt.Sprintf("%s[%d] cols=[%s]", format, len(rows), strings.Join(cols, ","))
 		}
@@ -269,11 +425,13 @@ func WriteDataFile(path string, data any, pretty bool) (map[string]any, error) {
 		}
 		raw = append(raw, '\n')
 	case ".csv":
-		rows = toMapRows(data)
-		raw, err = formatCSV(rows, nil)
+		var cols []string
+		rows, cols = tabularRowsAndCols(data)
+		raw, err = formatCSV(rows, cols)
 	case ".xlsx":
-		rows = toMapRows(data)
-		raw, err = formatXLSX(rows)
+		var cols []string
+		rows, cols = tabularRowsAndCols(data)
+		raw, err = formatXLSX(rows, cols)
 	default:
 		return nil, contract.UsageField("extract", "--out", ".json | .csv | .xlsx", "不支持的输出格式", nil)
 	}
@@ -305,22 +463,26 @@ func SaveBody(path string, value any, isJSON bool) (map[string]any, error) {
 	case ".json":
 		raw, err = json.MarshalIndent(value, "", "  ")
 		raw = append(raw, '\n')
-	case ".csv":
+	case ".csv", ".xlsx":
 		arr, ok := value.([]any)
 		if !ok {
-			return nil, contract.NewFailure("INVALID_FORMAT", "导出 CSV 需要 JSON 对象数组", "用 --path 选择对象数组字段，或改存为 .json")
+			return nil, contract.NewFailure("INVALID_FORMAT", "导出 CSV/XLSX 需要 JSON 对象数组", "用 --path 选择对象数组字段，或改存为 .json")
 		}
 		rows = make([]map[string]any, 0, len(arr))
 		for _, item := range arr {
 			m, ok := item.(map[string]any)
 			if !ok {
-				return nil, contract.NewFailure("INVALID_FORMAT", "导出 CSV 需要 JSON 对象数组", "改存为 .json")
+				return nil, contract.NewFailure("INVALID_FORMAT", "导出 CSV/XLSX 需要 JSON 对象数组", "改存为 .json")
 			}
 			rows = append(rows, m)
 		}
-		raw, err = formatCSV(rows, nil)
+		if ext == ".xlsx" {
+			raw, err = formatXLSX(rows, nil)
+		} else {
+			raw, err = formatCSV(rows, nil)
+		}
 	default:
-		return nil, contract.UsageField("network", "--out", ".json | .csv | .txt", "不支持的保存格式", nil)
+		return nil, contract.UsageField("network", "--out", ".json | .csv | .xlsx | .txt", "不支持的保存格式", nil)
 	}
 	if err != nil {
 		return nil, err
@@ -544,6 +706,12 @@ func readXLSX(path string) ([]any, error) {
 			if idx, err := strconv.Atoi(v); err == nil && idx >= 0 && idx < len(shared) {
 				return shared[idx]
 			}
+		}
+		if t == "b" {
+			if v == "1" {
+				return "true"
+			}
+			return "false"
 		}
 		if ist != "" {
 			return ist

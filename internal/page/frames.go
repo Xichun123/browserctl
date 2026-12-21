@@ -2,6 +2,7 @@ package page
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/Xichun123/browserctl/internal/bridge"
 	"github.com/Xichun123/browserctl/internal/contract"
@@ -56,6 +57,12 @@ func SelectFrame(chrome *bridge.Chrome, selector string) (*bridge.Chrome, error)
 				mParams, _ := st[1].(map[string]any)
 				r, err := child.CustomCDP(mName, mParams)
 				if err != nil {
+					if f := contract.AsFailure(err); f.Code == "DIALOG_OPEN" && strings.HasPrefix(mName, "Input.") {
+						if dlg, ok := f.Details["dialog"].(map[string]any); ok && dlg != nil {
+							child.OpenedDialog = dlg
+							return out, nil
+						}
+					}
 					return nil, err
 				}
 				out = append(out, r)
@@ -76,6 +83,10 @@ func SelectFrame(chrome *bridge.Chrome, selector string) (*bridge.Chrome, error)
 			}
 			if method == "Runtime.evaluate" {
 				p2["contextId"] = ctxID
+			} else if method == "Accessibility.getFullAXTree" {
+				if _, has := p2["frameId"]; !has {
+					p2["frameId"] = id
+				}
 			}
 			return chrome.CDP(method, p2)
 		}
@@ -86,6 +97,12 @@ func SelectFrame(chrome *bridge.Chrome, selector string) (*bridge.Chrome, error)
 				mParams, _ := st[1].(map[string]any)
 				r, err := child.CustomCDP(mName, mParams)
 				if err != nil {
+					if f := contract.AsFailure(err); f.Code == "DIALOG_OPEN" && strings.HasPrefix(mName, "Input.") {
+						if dlg, ok := f.Details["dialog"].(map[string]any); ok && dlg != nil {
+							child.OpenedDialog = dlg
+							return out, nil
+						}
+					}
 					return nil, err
 				}
 				out = append(out, r)
@@ -109,7 +126,28 @@ func SelectFrame(chrome *bridge.Chrome, selector string) (*bridge.Chrome, error)
 		if oid == "" {
 			return x, y, nil
 		}
-		fn := fmt.Sprintf(`function(){ const r = this.getBoundingClientRect(); const cs = getComputedStyle(this); return { x: r.left + parseFloat(cs.borderLeftWidth||0) + parseFloat(cs.paddingLeft||0) + %f, y: r.top + parseFloat(cs.borderTopWidth||0) + parseFloat(cs.paddingTop||0) + %f }; }`, x, y)
+		fn := fmt.Sprintf(`function(){
+			const measure = () => {
+				const r = this.getBoundingClientRect();
+				const cs = getComputedStyle(this);
+				const rx = r.left + parseFloat(cs.borderLeftWidth||0) + parseFloat(cs.paddingLeft||0) + %f;
+				const ry = r.top + parseFloat(cs.borderTopWidth||0) + parseFloat(cs.paddingTop||0) + %f;
+				if (!r.width || !r.height || rx < 0 || ry < 0 || rx >= innerWidth || ry >= innerHeight) return { error: 'NOT_VISIBLE' };
+				const hit = document.elementFromPoint(rx, ry);
+				if (!hit || (hit !== this && !this.contains(hit))) {
+					const blocker = hit && { tag: hit.tagName?.toLowerCase(), id: hit.id || undefined,
+						role: hit.getAttribute?.('role') || undefined, text: (hit.innerText || hit.textContent || '').trim().slice(0, 160) };
+					return { error: 'OBSCURED', blocker };
+				}
+				return { x: rx, y: ry };
+			};
+			let pt = measure();
+			if (pt.error) {
+				this.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+				pt = measure();
+			}
+			return pt;
+		}`, x, y)
 		callRes, err := chrome.CDP("Runtime.callFunctionOn", map[string]any{"objectId": oid, "functionDeclaration": fn, "returnByValue": true})
 		if err != nil {
 			return x, y, nil
@@ -119,6 +157,17 @@ func SelectFrame(chrome *bridge.Chrome, selector string) (*bridge.Chrome, error)
 			return x, y, nil
 		}
 		pt, _ := ro["value"].(map[string]any)
+		if errCode := strOf(pt["error"]); errCode != "" {
+			details := map[string]any{"dispatched": false}
+			if b, ok := pt["blocker"]; ok && b != nil {
+				details["blocker"] = b
+			}
+			msg := prepareReasons[errCode]
+			if msg == "" {
+				msg = errCode
+			}
+			return 0, 0, contract.NewFailure(errCode, msg, "请检查页面滚动位置或遮挡层后重试", details)
+		}
 		rx, _ := numOf(pt["x"])
 		ry, _ := numOf(pt["y"])
 		return rx, ry, nil

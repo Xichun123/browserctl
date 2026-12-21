@@ -41,9 +41,41 @@ func TestSessionExclusivityBorrowAndOperations(t *testing.T) {
 	}
 	task.Release()
 
-	// Forget releases borrowed session cleanly
-	if err := ForgetSession("borrowed-s"); err != nil {
-		t.Fatalf("ForgetSession: %v", err)
+	// Opened tab: forget without --keep-open refuses with OPENED_TAB and next=close
+	if _, err := ForgetSession("sess-a", false); err == nil {
+		t.Fatal("expected OPENED_TAB refusal on forget of opened session without --keep-open")
+	} else if f := contract.AsFailure(err); f.Code != "OPENED_TAB" || f.Next == nil || f.Next.Op != "close" || f.Next.Args["session"] != "sess-a" {
+		t.Fatalf("expected OPENED_TAB with next=close(sess-a), got %+v", f)
+	}
+
+	// Open with duplicate session name returns SESSION_EXISTS with next=go
+	dupTask := &Task{}
+	if _, err := dupTask.Acquire("open", "sess-a", "/tmp/ws", "", nil); err == nil {
+		dupTask.Release()
+		t.Fatal("expected SESSION_EXISTS on duplicate open")
+	} else {
+		dupTask.Release()
+		if f := contract.AsFailure(err); f.Code != "SESSION_EXISTS" || f.Next == nil || f.Next.Op != "go" || f.Next.Args["session"] != "sess-a" {
+			t.Fatalf("expected SESSION_EXISTS with next=go(sess-a), got %+v", f)
+		}
+	}
+
+	// Forget releases borrowed session cleanly and returns its metadata
+	info, err := ForgetSession("borrowed-s", false)
+	if err != nil {
+		t.Fatalf("ForgetSession borrowed: %v", err)
+	}
+	if info == nil || info.Origin != "borrowed" || info.Tab != "102" {
+		t.Fatalf("unexpected forgotten borrowed info: %+v", info)
+	}
+
+	// Forget on opened session succeeds when keepOpen=true
+	openedInfo, err := ForgetSession("sess-a", true)
+	if err != nil {
+		t.Fatalf("ForgetSession opened --keep-open: %v", err)
+	}
+	if openedInfo == nil || openedInfo.Origin != "opened" || openedInfo.Tab != "101" {
+		t.Fatalf("unexpected forgotten opened info: %+v", openedInfo)
 	}
 
 	// Idempotent operations table: Begin -> duplicate refused -> conflict refused -> Update -> GetStatus

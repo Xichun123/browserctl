@@ -47,6 +47,22 @@ var optShortHint = map[string]string{
 	"if-result":      "/PTR=VAL",
 }
 
+var limitDescByCommand = map[string]string{
+	"snapshot":   "最大返回控件条数（1–1000，默认 60，非字符数）",
+	"read":       "最大返回字符数（1–100000，默认 8000）",
+	"pdf-read":   "最大返回字符数（1–100000，默认 12000）",
+	"extract":    "最大返回条目或字符数（1–100000，默认全部）",
+	"click":      "配合 --download --read 时的最大返回字符数（1–100000，默认 12000）",
+	"download":   "配合 --read 时的最大返回字符数（1–100000，默认 12000）",
+	"downloads":  "最大返回记录条数（1–1000，默认 25；配合 --read 时为字符数 1–100000，默认 12000）",
+	"network":    "最大返回条数（list/messages 1–1000，默认 50）或字符数（detail/body 1–100000，默认 8000）",
+	"console":    "最大返回日志条数（1–1000，默认 100）",
+	"bookmarks":  "最大返回书签条数（1–1000，默认 50）",
+	"history":    "最大返回历史记录条数（1–1000，默认 50）",
+	"operations": "最大返回操作回执条数（1–1000，默认 100）",
+	"audit":      "最大返回审计日志条数（1–1000，默认 100）",
+}
+
 func splitCommandOptions(spec CommandSpec) (map[string]string, map[string]any) {
 	optSet := make(map[string]bool, len(spec.Options))
 	for _, k := range spec.Options {
@@ -80,7 +96,13 @@ func splitCommandOptions(spec CommandSpec) (map[string]string, map[string]any) {
 			continue
 		}
 		o := AllOptions[k]
-		entry := map[string]any{"type": o.Type, "desc": o.Desc}
+		desc := o.Desc
+		if k == "limit" {
+			if custom, ok := limitDescByCommand[spec.Name]; ok {
+				desc = custom
+			}
+		}
+		entry := map[string]any{"type": o.Type, "desc": desc}
 		if o.Default != nil {
 			entry["default"] = o.Default
 		}
@@ -197,12 +219,12 @@ func Discover(req *Request) (map[string]any, error) {
 		"shared_groups":  sharedOptionLegend(),
 		"example": []string{
 			"browserctl open https://example.com --session demo",
-			"browserctl snapshot --session demo",
 			"browserctl read --limit 6000 --session demo",
+			"browserctl go https://example.com/next --session demo",
 			"browserctl close --session demo",
 		},
 		"rules": []string{
-			"并行任务用独立 --session；借用标签用 use/forget（禁 close）；--operation-id 防重放；--dry-run 真实预检",
+			"连续查多页用 go 复用原标签；open 默认归入折叠 Browserctl 组，用完必须 close（forget 仅归还 use 借用页）；--operation-id 防重放；--dry-run 真实预检",
 			"以 - 开头或含换行输入用 fill --value 或 --stdin；全局选项子命令前后皆可；超 28KiB 自动落盘 spill_file 并附 spill_shape",
 			"NEEDS_HUMAN 保留标签待人处理；outcome=unknown 先核对再 resume，禁重放",
 		},

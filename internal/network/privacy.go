@@ -14,18 +14,18 @@ import (
 const Mask = "[redacted]"
 
 var (
-	rePrivateSub   = regexp.MustCompile(`(?i)(passwd|passphrase|passcode|onetimecode|recoverycode|accesscode|loginname|bankaccount|secret|token|apikey|accesskey|privatekey|session|cookie|credential|bearer|signature|csrf|xsrf|verificationcode|securitycode|otp|nationalid|idcard|identitynumber|email|phone|mobile|address|密码|密钥|令牌|验证码|身份证|手机号|邮箱|住址|银行卡)`)
-	rePrivateExact = regexp.MustCompile(`(?i)^(key|sig|sid|jwt|pin|code|pass|pwd|password|tel|ticket|nonce|sso|state|realname|fullname|username|firstname|lastname|contact|dob|birthdate|clientid|cardno|cvv|ssn|setcookie|user|userid|account|accountid|ip|ipaddress|recipient|auth|authorization|收件人|联系人|联系电话|姓名)$`)
-	reOpaque       = regexp.MustCompile(`(?i)([\w-]{32,}|[\w.+-]{1,100}@[\w.-]{1,160}\.[a-z]{2,}|(?:\d[ -]?){10,}|\beyJ[\w-]+\.[\w-]+\.)`)
-	reVisibleQuery = regexp.MustCompile(`(?i)^(p|page|pageSize|pageNo|pageIndex|size|limit|offset|skip|take|per_page|sort|order|direction|lang|locale|category|status|type|filter|from|to|date|start|end)$`)
-	reSafeKey      = regexp.MustCompile(`^[\p{L}\d_.\[\]-]+$`)
-	reSafeVal      = regexp.MustCompile(`^[\p{L}\d ._:-]{0,100}$`)
-	reSafeExport   = regexp.MustCompile(`^[\p{L}_-][\p{L}\d._-]{0,39}$`)
-	reOrderIDKey   = regexp.MustCompile(`(?i)^(order|product|record|item|row|invoice)?_?id$`)
-	reBigDigits    = regexp.MustCompile(`^\d{16,30}$`)
-	reKeyAssign    = regexp.MustCompile(`([\p{L}\d_.-]{1,80})["'\s]{0,16}[:=：]`)
-	reBearerOrPem  = regexp.MustCompile(`(?i)\b(bearer|basic)\s+\S+|-----BEGIN [^\r\n]{0,80}KEY-----|(https?|wss?)://\S+[?#]`)
-	reFourDigits   = regexp.MustCompile(`\d{4}`)
+	rePrivateSub       = regexp.MustCompile(`(?i)(passwd|passphrase|passcode|onetimecode|recoverycode|accesscode|loginname|bankaccount|secret|token|apikey|accesskey|privatekey|session|cookie|credential|bearer|signature|csrf|xsrf|verificationcode|securitycode|otp|nationalid|idcard|identitynumber|email|phone|mobile|address|密码|密钥|令牌|验证码|身份证|手机号|邮箱|住址|银行卡)`)
+	rePrivateExact     = regexp.MustCompile(`(?i)^(key|sig|sid|jwt|pin|code|pass|pwd|password|tel|ticket|nonce|sso|state|realname|fullname|username|firstname|lastname|contact|dob|birthdate|clientid|cardno|cvv|ssn|setcookie|user|userid|account|accountid|ip|ipaddress|recipient|auth|authorization|收件人|联系人|联系电话|姓名)$`)
+	reOpaque           = regexp.MustCompile(`(?i)([\w-]{32,}|[\w.+-]{1,100}@[\w.-]{1,160}\.[a-z]{2,}|(?:\d[ -]?){10,}|\beyJ[\w-]+\.[\w-]+\.)`)
+	reVisibleQuery     = regexp.MustCompile(`(?i)^(p|page|pageSize|pageNo|pageIndex|size|limit|offset|skip|take|per_page|sort|order|direction|lang|locale|category|status|type|filter|from|to|date|start|end)$`)
+	reSafeKey          = regexp.MustCompile(`^[\p{L}\d_.\[\]-]+$`)
+	reSafeVal          = regexp.MustCompile(`^[\p{L}\d ._:-]{0,100}$`)
+	reSafeExport       = regexp.MustCompile(`^[\p{L}_-][\p{L}\d._-]{0,39}$`)
+	reSafeNumericIDKey = regexp.MustCompile(`(?i)(?:^|[_-])(?:id|ids|id_?str|cursor|ts|timestamp|time_?ms|epoch|snowflake|seq|sequence|version|rev|sku|asin|isbn|mid|tid|pid|cid|oid)$|(?:Id|IdStr|Cursor|Timestamp|TimeMs)$`)
+	reBigDigits        = regexp.MustCompile(`^\d{10,30}$`)
+	reKeyAssign        = regexp.MustCompile(`([\p{L}\d_.-]{1,80})["'\s]{0,16}[:=：]`)
+	reBearerOrPem      = regexp.MustCompile(`(?i)\b(bearer|basic)\s+\S+|-----BEGIN [^\r\n]{0,80}KEY-----|(https?|wss?)://\S+[?#]`)
+	reFourDigits       = regexp.MustCompile(`\d{4}`)
 )
 
 func stripNonAlphaNum(s string) string {
@@ -199,7 +199,7 @@ func Scrub(value any, budget int) (any, bool) {
 		}
 		switch tv := node.(type) {
 		case string:
-			if reOrderIDKey.MatchString(key) && reBigDigits.MatchString(tv) {
+			if !IsPrivateKey(key) && reSafeNumericIDKey.MatchString(key) && reBigDigits.MatchString(tv) {
 				return tv
 			}
 			return SafeText(tv)

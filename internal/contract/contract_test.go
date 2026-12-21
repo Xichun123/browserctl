@@ -142,6 +142,18 @@ func TestHelpEqualsSchemaAndBudgetSafe(t *testing.T) {
 	if !ok || rsMap["$schema"] == "" {
 		t.Fatalf("missing response_schema: %+v", rs)
 	}
+
+	// Ensure snapshot & read clarify --limit units/ranges to avoid count-vs-char confusion.
+	snapDesc := DescribeCommand("snapshot", false)
+	snapLim := snapDesc["options"].(map[string]any)["--limit"].(map[string]any)["desc"].(string)
+	if !strings.Contains(snapLim, "1–1000") || !strings.Contains(snapLim, "控件") {
+		t.Fatalf("snapshot --limit desc should specify 1–1000 controls, got: %q", snapLim)
+	}
+	readDesc := DescribeCommand("read", false)
+	readLim := readDesc["options"].(map[string]any)["--limit"].(map[string]any)["desc"].(string)
+	if !strings.Contains(readLim, "1–100000") || !strings.Contains(readLim, "字符") {
+		t.Fatalf("read --limit desc should specify 1–100000 chars, got: %q", readLim)
+	}
 }
 
 func TestEnforceBudgetSpillAndValidJSON(t *testing.T) {
@@ -212,5 +224,92 @@ func TestURLValidation(t *testing.T) {
 	}
 	if _, err := NormalizeWebURL("https://user:pass@example.com/", "open"); err == nil {
 		t.Fatal("URL with embedded credentials must be rejected")
+	}
+}
+
+func TestTabLifecycleFlagsValidation(t *testing.T) {
+	// open: --group and --no-group are mutually exclusive
+	if r, err := Parse([]string{"open", "https://example.com", "--session", "s1", "--no-group"}, nil, ""); err != nil || r.Opts["no-group"] != true {
+		t.Fatalf("expected open --no-group to parse, got req=%+v err=%v", r, err)
+	}
+	if _, err := Parse([]string{"open", "https://example.com", "--group", "Work", "--no-group"}, nil, ""); err == nil {
+		t.Fatal("expected USAGE error for --group + --no-group")
+	}
+
+	// forget: --keep-open allowed
+	if r, err := Parse([]string{"forget", "--session", "s1", "--keep-open"}, nil, ""); err != nil || r.Opts["keep-open"] != true {
+		t.Fatalf("expected forget --keep-open to parse, got req=%+v err=%v", r, err)
+	}
+
+	// close --all-opened ignores envSession and rejects incompatible flags
+	if r, err := Parse([]string{"close", "--all-opened", "--dry-run"}, nil, "env-sess"); err != nil {
+		t.Fatalf("expected close --all-opened to ignore envSession, got err=%v", err)
+	} else if r.Opts["all-opened"] != true || r.Opts["session"] != nil {
+		t.Fatalf("unexpected close --all-opened opts: %+v", r.Opts)
+	}
+	for _, argv := range [][]string{
+		{"close", "--all-opened", "--session", "s1"},
+		{"close", "--all-opened", "--tab", "123"},
+		{"close", "--all-opened", "--allow-borrowed"},
+		{"close", "--all-opened", "--discard"},
+	} {
+		if _, err := Parse(argv, nil, ""); err == nil {
+			t.Fatalf("expected USAGE error for %v", argv)
+		}
+	}
+
+	// batch rejects close --all-opened
+	if _, err := CompileBatch(`[["close","--all-opened"]]`, map[string]any{}); err == nil {
+		t.Fatal("expected batch to reject close --all-opened")
+	}
+
+	// read --out parses cleanly and rejects --offset/--limit
+	if r, err := Parse([]string{"read", "--out", "/tmp/out.txt", "--dry-run", "--session", "s1"}, nil, ""); err != nil || r.Opts["out"] != "/tmp/out.txt" {
+		t.Fatalf("expected read --out --dry-run to parse, got req=%+v err=%v", r, err)
+	}
+	for _, argv := range [][]string{
+		{"read", "--out", "/tmp/out.txt", "--limit", "100", "--session", "s1"},
+		{"read", "--out", "/tmp/out.txt", "--offset", "10", "--session", "s1"},
+	} {
+		if _, err := Parse(argv, nil, ""); err == nil {
+			t.Fatalf("expected USAGE error for %v", argv)
+		}
+	}
+
+	// eval/exec --stdin and --out (.json/.csv/.xlsx/.txt) + network body --out .xlsx + global --json + missing-value-before-flag
+	if r, err := Parse([]string{"eval", "--stdin", "--out", "/tmp/e.json", "--dry-run", "--session", "s1"}, nil, ""); err != nil || r.Opts["stdin"] != true || r.Opts["out"] != "/tmp/e.json" {
+		t.Fatalf("expected eval --stdin --out --dry-run to parse, got req=%+v err=%v", r, err)
+	}
+	if r, err := Parse([]string{"eval", "1+1", "--out", "/tmp/e.csv", "--session", "s1"}, nil, ""); err != nil || r.Opts["out"] != "/tmp/e.csv" {
+		t.Fatalf("expected eval --out .csv to parse, got req=%+v err=%v", r, err)
+	}
+	if r, err := Parse([]string{"exec", "--stdin", "--out", "/tmp/x.xlsx", "--session", "s1"}, nil, ""); err != nil || r.Opts["stdin"] != true || r.Opts["out"] != "/tmp/x.xlsx" {
+		t.Fatalf("expected exec --stdin --out .xlsx to parse, got req=%+v err=%v", r, err)
+	}
+	if r, err := Parse([]string{"sessions", "--json"}, nil, ""); err != nil || r.Name != "sessions" {
+		t.Fatalf("expected sessions --json compat flag to parse, got req=%+v err=%v", r, err)
+	}
+	if _, err := Parse([]string{"auth", "--signed-in", "--session", "s1"}, nil, ""); err == nil {
+		t.Fatal("expected USAGE error when --signed-in is immediately followed by --session")
+	} else {
+		f := AsFailure(err)
+		if f.Code != "USAGE" || f.Field != "--signed-in" {
+			t.Fatalf("expected USAGE pointing at --signed-in, got code=%s field=%q msg=%s", f.Code, f.Field, f.Message)
+		}
+	}
+	if r, err := Parse([]string{"network", "body", "1.2", "--path", "/rows", "--out", "/tmp/n.xlsx", "--session", "s1"}, nil, ""); err != nil || r.Opts["out"] != "/tmp/n.xlsx" {
+		t.Fatalf("expected network body --out .xlsx to parse, got req=%+v err=%v", r, err)
+	}
+	for _, argv := range [][]string{
+		{"eval", "--session", "s1"},
+		{"eval", "1+1", "--stdin", "--session", "s1"},
+		{"eval", "1+1", "--out", "/tmp/e.pdf", "--session", "s1"},
+		{"exec", "return 1", "--stdin", "--session", "s1"},
+		{"exec", "--file", "/tmp/a.js", "--stdin", "--session", "s1"},
+		{"exec", "return 1", "--out", "/tmp/x.pdf", "--session", "s1"},
+	} {
+		if _, err := Parse(argv, nil, ""); err == nil {
+			t.Fatalf("expected USAGE error for %v", argv)
+		}
 	}
 }
