@@ -660,7 +660,7 @@ func Doctor() (map[string]any, error) {
 		hint := recoveryHint()
 		if !setup.IsIsolated() {
 			if installed {
-				hint = "在 chrome://extensions 加载或重新加载 Browserctl，若显示 OFF 则点击扩展恢复；若仅访问免登录公开网页，可用 browserctl sandbox start"
+				hint = "在 chrome://extensions 加载或重新加载 Browserctl，若显示 OFF 则点扩展图标并选择「恢复本地控制」；若仅访问免登录公开网页，可用 browserctl sandbox start"
 			} else {
 				hint = "运行 browserctl setup"
 			}

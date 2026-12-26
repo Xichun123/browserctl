@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="color-scheme" content="light dark">
+  <title>Browserctl</title>
+  <link rel="stylesheet" href="popup.css">
+  <script type="module" src="popup.js"></script>
+</head>
+<body>
+  <header>
+    <img src="icons/icon-48.png" alt="" width="24" height="24">
+    <strong>Browserctl</strong>
+    <span id="state" role="status">读取中…</span>
+  </header>
+  <button id="pick" type="button" disabled aria-describedby="tip">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3H5a2 2 0 0 0-2 2v4m12-6h4a2 2 0 0 1 2 2v4M3 15v4a2 2 0 0 0 2 2h4m1-11 11 4-5 2-2 5z"/></svg>
+    <span>选择网页元素</span>
+  </button>
+  <p id="tip">可暂存后跨页选择，复制或引用到 Pi</p>
+  <footer>
+    <button id="control" type="button" disabled>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path id="pause" d="M8 5v14m8-14v14"/><path id="resume" d="M7 4l12 8-12 8z"/></svg>
+      <span>暂停本地控制</span>
+    </button>
+  </footer>
+  <p id="error" role="alert"></p>
+</body>
+</html>

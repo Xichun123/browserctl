@@ -1,13 +1,18 @@
 import { debug, expire, release } from './debug.js'
 import { manageExtensions } from './management.js'
 import { internalUrl } from './internal.js'
+import { Roam } from './roam.js'
 
 const HOST = 'dev.browserctl.chrome'
 const workerId = crypto.randomUUID()
 const operationContexts = new Map()
 const operationEvents = new Map()
 const EVENT_LIMIT = 100
+const roam = new Roam()
+const pickerMessages = new Set(['pick.status', 'pick.stash', 'pick.undo', 'pick.clear', 'pick.copy', 'roam.targets', 'roam.send'])
 let port, starting = false
+
+chrome.tabs.onRemoved.addListener(tabId => roam.removeTab(tabId))
 
 function cleanupOperations() {
   const now = Date.now()
@@ -148,6 +153,10 @@ async function groupTab(tab, title, { color, collapseOnCreate = false } = {}) {
 }
 
 async function dispatch(r, connection) {
+  if (r.op === 'roam') {
+    if (connection !== port) reject('DISCONNECTED', '本地控制已断开。')
+    return roam.request(r)
+  }
   if (r.op === 'extensions') return manageExtensions(r)
   if (r.op === 'label') {
     await chrome.storage.local.set({ label: r.label })
@@ -284,13 +293,18 @@ async function start() {
   try {
     if ((await chrome.storage.local.get('paused')).paused) return
     const hello = await profileInfo()
+    // A pause can arrive while the profile is being read.
+    if ((await chrome.storage.local.get('paused')).paused) return
     const connection = chrome.runtime.connectNative(HOST)
     port = connection
     connection.onMessage.addListener(message => { void respond(connection, message) })
     connection.onDisconnect.addListener(() => {
       const reason = chrome.runtime.lastError?.message
       if (reason) console.warn('Browserctl', reason)
-      if (port === connection) port = undefined
+      if (port === connection) {
+        port = undefined
+        roam.disconnect()
+      }
       void expire(true)
     })
     connection.postMessage(hello)
@@ -299,7 +313,7 @@ async function start() {
 
 async function showPaused(paused) {
   await chrome.action.setBadgeText({ text: paused ? 'OFF' : '' })
-  await chrome.action.setTitle({ title: paused ? 'Browserctl · 点击恢复本地控制' : 'Browserctl · 点击暂停本地控制' })
+  await chrome.action.setTitle({ title: paused ? 'Browserctl · 本地控制已暂停' : chrome.runtime.getManifest().action.default_title })
 }
 
 async function boot() {
@@ -309,6 +323,7 @@ async function boot() {
 }
 chrome.alarms.onAlarm.addListener(async alarm => {
   if (alarm.name !== 'maintain') return
+  roam.prune()
   await expire()
   await start()
 })
@@ -319,12 +334,20 @@ async function setPaused(paused) {
   if (paused) {
     port?.disconnect()
     port = undefined
+    roam.disconnect()
     await expire(true)
   } else await start()
   await showPaused(paused)
 }
-chrome.action.onClicked.addListener(async () => {
-  await setPaused(!(await chrome.storage.local.get('paused')).paused)
+chrome.runtime.onMessage.addListener((message, sender, respond) => {
+  if (pickerMessages.has(message?.type)) {
+    void roam.content(message, sender, !!port).then(respond)
+    return true
+  }
+  if (sender.id !== chrome.runtime.id || sender.url !== chrome.runtime.getURL('popup.html') ||
+      message?.type !== 'setPaused' || typeof message.paused !== 'boolean') return
+  void setPaused(message.paused).then(() => respond(true), () => respond(false))
+  return true
 })
 chrome.debugger.onDetach.addListener((_, reason) => {
   if (reason === 'canceled_by_user') void setPaused(true)

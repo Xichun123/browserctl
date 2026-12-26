@@ -289,7 +289,7 @@ func StartChrome(scope Scope, debug bool) ([]Peer, error) {
 	}
 	if running && !wokeProfile {
 		return nil, contract.NewFailure("BRIDGE_UNAVAILABLE", "Chrome 正在运行但未连接 Browserctl 扩展",
-			"用 browserctl doctor 检查连接；若扩展显示 OFF 请点击扩展图标恢复；若仅访问免登录公开网页可改用 browserctl sandbox start", map[string]any{"dispatched": false})
+			"用 browserctl doctor 检查连接；若扩展显示 OFF 请点扩展图标并选择「恢复本地控制」；若仅访问免登录公开网页可改用 browserctl sandbox start", map[string]any{"dispatched": false})
 	}
 	return nil, contract.NewFailure("TIMEOUT", "等待 Chrome 启动或连接超时，未发送操作",
 		"用 browserctl doctor 检查连接；若扩展显示 OFF 请本人点击恢复；免登录公开网页也可改用 browserctl sandbox start", map[string]any{"dispatched": false})
